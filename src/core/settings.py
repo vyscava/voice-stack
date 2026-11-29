@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -331,6 +331,13 @@ class Settings(BaseSettings):
             "Accepted by gpt-audio-mini on OpenRouter: alloy, shimmer, coral, marin, sage, nova."
         ),
     )
+    AGENT_AUDIO_ASK_TIMEOUT_S: float = Field(
+        default=45.0,
+        description="How long ask_assistant waits for the inner brain (AGENT_BRAIN_TIMEOUT_S bounds normal turns).",
+    )
+    AGENT_AUDIO_PROGRESS_EVERY_S: float = Field(
+        default=8.0, description="While ask_assistant waits, repeat the progress line this often. 0 = once."
+    )
     AGENT_AUDIO_ASK_MAX_TOKENS: int = Field(
         default=800,
         description="Token cap of the inner brain's answer to ask_assistant (AGENT_LLM_MAX_TOKENS elsewhere).",
@@ -351,6 +358,12 @@ class Settings(BaseSettings):
     AGENT_NOISE_FILTER_LIB: str = Field(
         default="/app/lib/libdeep_filter_ladspa.so", description="Path of the DeepFilterNet LADSPA library."
     )
+    AGENT_NOISE_FILTER_INPUT_GAIN_DB: float = Field(
+        default=0.0,
+        ge=-24.0,
+        le=12.0,
+        description="Gain applied to the caller's audio before the filter (negative if the input clips), in dB.",
+    )
     AGENT_NOISE_FILTER_ATTENUATION_DB: float = Field(
         default=100.0, description="How far the filter may push noise down, in dB (100 = no limit)."
     )
@@ -361,6 +374,10 @@ class Settings(BaseSettings):
     # which must then name a voice the hosted model offers.
     AGENT_STT_PROVIDER: str = Field(default="local", description="local | openrouter")
     AGENT_STT_MODEL: str = Field(default="deepgram/nova-3", description="Hosted STT model (openrouter provider).")
+    AGENT_STT_KEYTERMS: str = Field(
+        default="",
+        description="Comma-separated terms the hosted STT should favour (names, jargon). Only some models accept them.",
+    )
     AGENT_TTS_PROVIDER: str = Field(default="local", description="local | openrouter")
     AGENT_TTS_MODEL: str = Field(default="deepgram/aura-2", description="Hosted TTS model (openrouter provider).")
     AGENT_CALL_CALLER_NAME: str = Field(
@@ -497,6 +514,13 @@ class Settings(BaseSettings):
         default="Desculpa, não consegui pensar nisso agora. Tenta de novo daqui a pouco.",
         description="The apology for a Portuguese turn.",
     )
+
+    @field_validator("AGENT_AUDIO_PROGRESS_EVERY_S")
+    @classmethod
+    def _progress_every_is_off_or_sane(cls, value: float) -> float:
+        if value != 0 and value < 2:  # a progress line every second would talk over the caller's silence
+            raise ValueError("AGENT_AUDIO_PROGRESS_EVERY_S must be 0 or at least 2")
+        return value
 
     # Debug settings
     DEBUG_PRESERVE_FAILED_UPLOADS: bool = Field(

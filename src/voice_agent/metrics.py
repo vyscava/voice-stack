@@ -24,6 +24,12 @@ STAGE_SECONDS = Histogram(
     ["stage"],
     buckets=(0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10, 20),
 )
+INPUT_PEAK = Histogram(
+    "voice_agent_input_peak",
+    "Peak level (0..1 of full scale) of each caller audio frame, before any input gain; recorded only while the "
+    "noise filter runs. Frames near 1 are clipping.",
+    buckets=(0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99, 1.0),
+)
 TURNS = Counter("voice_agent_turns_total", "Turns answered, by outcome.", ["outcome"])
 BRAIN_FAILURES = Counter("voice_agent_brain_failures_total", "Brain replies replaced by an apology, by kind.", ["kind"])
 BARGE_INS = Counter("voice_agent_barge_ins_total", "Times the caller started talking while the agent spoke.")

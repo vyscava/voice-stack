@@ -784,8 +784,8 @@ def test_hosted_stt_is_primary_with_local_fallback():
     )
     got = worker.build_stt(s, vad=object())
     assert isinstance(got, FallbackBatchSTT)
-    assert str(got._primary._client.base_url).startswith("https://openrouter.ai/api/v1")
-    assert got._primary._opts.model == "deepgram/nova-3"
+    assert got._primary._url == "https://openrouter.ai/api/v1/audio/transcriptions"
+    assert got._primary.model == "deepgram/nova-3" and got._primary._keyterms == []
 
 
 def test_hosted_tts_uses_the_hosted_model_and_voice():

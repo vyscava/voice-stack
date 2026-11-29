@@ -170,8 +170,16 @@ class DenoisedAudioInput(io.AudioInput):
     fails inside the call (pass-through), not at session start.
     """
 
-    def __init__(self, source: io.AudioInput, make_filter: Callable[[], Any], *, prebuilt: Any = None) -> None:
+    def __init__(
+        self,
+        source: io.AudioInput,
+        make_filter: Callable[[], Any],
+        *,
+        prebuilt: Any = None,
+        input_gain_db: float = 0.0,
+    ) -> None:
         super().__init__(label="denoised", source=source)
+        self._gain = 10.0 ** (input_gain_db / 20.0) if input_gain_db else 1.0  # 1.0: the signal is untouched
         self._make_filter = make_filter
         self._buffer: HopBuffer | None = None
         self._filter: Any = prebuilt
@@ -202,6 +210,10 @@ class DenoisedAudioInput(io.AudioInput):
         try:
             started = time.perf_counter()
             samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size:
+                metrics.INPUT_PEAK.observe(float(np.max(np.abs(samples))))
+            if self._gain != 1.0:  # a phone line that clips is turned down before the filter, never past full scale
+                samples = np.clip(samples * self._gain, -1.0, 1.0)
             cleaned = self._buffer.feed(samples)
             metrics.NOISE_FILTER_SECONDS.observe(time.perf_counter() - started)
         except Exception:
