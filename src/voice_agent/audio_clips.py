@@ -140,7 +140,8 @@ async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) 
     """Render the lines that have no clip, up to RENDER_CONCURRENCY at a time, the greeting first.
 
     The first service failure stops the pass (a rejected clip does not): lines not started are left,
-    in-flight ones finish, and a failing service is not hit with the rest. Returns (lines still missing, whether a failure was permanent).
+    in-flight ones finish, and a failing service is not hit with the rest. Returns
+    (lines still missing, whether a failure was permanent).
     """
     model, voice = settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE
     lines = [line for line in clip_lines(settings) if cache.get(model, voice, line) is None]
