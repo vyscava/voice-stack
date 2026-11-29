@@ -63,6 +63,10 @@ class AudioError(RuntimeError):
         return self.status is not None and 400 <= self.status < 500 and self.status not in (408, 429)
 
 
+class ClipRejected(AudioError):
+    """A rendered clip was not the line (the model answered it, or the length is off): not a service failure."""
+
+
 @dataclass(frozen=True)
 class Transcript:
     text: str

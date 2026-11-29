@@ -113,6 +113,10 @@ class DeepFilter:
         if d.activate:
             d.activate(self._handle)
 
+    @property
+    def closed(self) -> bool:
+        return not self._handle
+
     def process(self, hop: np.ndarray) -> np.ndarray:
         if not self._handle:
             raise RuntimeError("the noise filter is closed")
@@ -191,6 +195,10 @@ class DenoisedAudioInput(io.AudioInput):
                 self._fail("load")
                 return frame
             self._buffer = HopBuffer(self._filter.process)
+        if getattr(self._filter, "closed", False):
+            # Shutdown closed the filter while frames are still being pulled: pass them through quietly.
+            self.close()
+            return frame
         try:
             started = time.perf_counter()
             samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0

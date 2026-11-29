@@ -24,7 +24,7 @@ from livekit import rtc
 
 from core.settings import Settings
 from voice_agent import metrics
-from voice_agent.audio_brain import SAMPLE_RATE, AudioError, AudioTurn, Pcm, Transcript, build_audio_turn
+from voice_agent.audio_brain import SAMPLE_RATE, AudioError, AudioTurn, ClipRejected, Pcm, Transcript, build_audio_turn
 from voice_agent.audio_queue import FrameBuilder
 from voice_agent.fillers import parse_phrases
 
@@ -133,14 +133,14 @@ async def render_clip(turn: AudioTurn, text: str, *, timeout_s: float = RENDER_T
 
 def _reject(text: str, spoken: str, why: str) -> None:
     logger.warning(f"audio clip rejected ({why}): wanted {text!r}, the model said {spoken!r}")
-    raise AudioError(f"clip render did not repeat the line: {why}")
+    raise ClipRejected(f"clip render did not repeat the line: {why}")
 
 
 async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) -> tuple[int, bool]:
     """Render the lines that have no clip, up to RENDER_CONCURRENCY at a time, the greeting first.
 
-    The first failure stops the pass (lines not started are left, in-flight ones finish): a failing
-    service is not hit with the rest. Returns (lines still missing, whether a failure was permanent).
+    The first service failure stops the pass (a rejected clip does not): lines not started are left,
+    in-flight ones finish, and a failing service is not hit with the rest. Returns (lines still missing, whether a failure was permanent).
     """
     model, voice = settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE
     lines = [line for line in clip_lines(settings) if cache.get(model, voice, line) is None]
@@ -159,7 +159,8 @@ async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) 
             except AudioError as exc:
                 logger.warning(f"audio clip not rendered: {exc}")
                 permanent = permanent or exc.permanent
-                stop.set()
+                if not isinstance(exc, ClipRejected):  # one bad line says nothing about the service
+                    stop.set()
                 return False
 
     done = await asyncio.gather(*(one(line) for line in lines))

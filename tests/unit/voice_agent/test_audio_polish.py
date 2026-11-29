@@ -17,7 +17,7 @@ from core.settings import Settings
 from tests.unit.voice_agent.audio_fakes import FakeAudio, audio_turn
 from tests.unit.voice_agent.test_audio_agent import Inner, make, run, text_stream
 from tests.unit.voice_agent.test_brains import FakeStreamingCall, _client
-from tests.unit.voice_agent.test_denoise import HOP, SAMPLE_RATE, Halve, Source, drain, frame
+from tests.unit.voice_agent.test_denoise import HOP, SAMPLE_RATE, Halve, Source, as_float, drain, frame
 from voice_agent import audio_agent, audio_clips, metrics, worker
 from voice_agent.audio_brain import AudioError, Pcm
 from voice_agent.audio_clips import ClipCache, clip_lines, frames_of, render_clip, render_missing, say_greeting
@@ -569,3 +569,36 @@ async def test_the_filter_build_overlaps_the_session_start():
     await asyncio.sleep(0)
     assert events == ["session.start running"]
     assert isinstance(await task, Halve) and events[-1] == "built"
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_clip_does_not_stop_the_pass_but_a_service_error_does():
+    s = settings()
+    lines = clip_lines(s)
+    answer = ("Sure, here is a long answer that is not the line.", 4.0)
+    audio = LineAudio({lines[2]: answer})  # a middle line the model always answers instead of repeating
+    cache = ClipCache()
+    missing, permanent = await render_missing(s, cache, audio)
+    assert (missing, permanent) == (1, False)
+    assert cache.get(MODEL, VOICE, lines[2]) is None
+    assert all(cache.get(MODEL, VOICE, line) is not None for i, line in enumerate(lines) if i != 2)
+    assert len(audio.requests) == len(lines)  # every line was tried, those after the reject too
+    for status in (429, 503):  # service errors stop it (covered for 500 above)
+        failing = LineAudio({lines[2]: AudioError("x", status=status)})
+        await render_missing(s, ClipCache(), failing)
+        assert len(failing.requests) < len(lines)
+
+
+def test_a_filter_closed_by_shutdown_passes_frames_through_without_logging_an_error(caplog):
+    caplog.set_level(logging.ERROR, logger="voice_agent")
+    halve = Halve()
+    samples = np.full(2400, 0.4, dtype=np.float32)
+    before = metrics.NOISE_FILTER_FAILURES.labels(reason="error")._value.get()
+    inp = DenoisedAudioInput(Source([frame(samples) for _ in range(3)]), lambda: halve, prebuilt=halve)
+    first, second, third = [drain(inp, 1)[0], None, None]
+    halve.close()  # start_filter_build's shutdown callback runs before the input's own close
+    second, third = drain(inp, 1)[0], drain(inp, 1)[0]
+    assert np.allclose(as_float(second), as_float(frame(samples)), atol=1e-3)  # raw, not filtered
+    assert np.allclose(as_float(third), as_float(frame(samples)), atol=1e-3)
+    assert caplog.text == "" and metrics.NOISE_FILTER_FAILURES.labels(reason="error")._value.get() == before
+    assert first.samples_per_channel == 2400
