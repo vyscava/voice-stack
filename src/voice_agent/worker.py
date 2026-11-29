@@ -65,7 +65,14 @@ def turn_handling(settings: Settings) -> dict[str, Any]:
         # VAD-based: adaptive interruption is a hosted feature. Words heard while
         # uninterruptible speech plays (an outbound call's opening) are kept, not
         # discarded, so they become the caller's first turn once it ends.
-        "interruption": {"mode": "vad", "discard_audio_if_uninterruptible": False},
+        "interruption": {
+            "mode": "vad",
+            "discard_audio_if_uninterruptible": False,
+            "min_duration": settings.AGENT_INTERRUPT_MIN_DURATION_S,
+            "min_words": settings.AGENT_INTERRUPT_MIN_WORDS,
+            "resume_false_interruption": settings.AGENT_RESUME_FALSE_INTERRUPTION,
+            "false_interruption_timeout": settings.AGENT_FALSE_INTERRUPTION_TIMEOUT_S,
+        },
         # Background speech never goes silent; cap the turn so it still ends.
         "user_turn_limit": {"max_duration": settings.AGENT_MAX_USER_TURN_S},
         # Off by default: it calls the brain speculatively before the turn is

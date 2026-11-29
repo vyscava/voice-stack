@@ -139,3 +139,23 @@ def test_hosted_speech_key_is_secret_in_settings_dumps():
     s = Settings(AGENT_OPENROUTER_API_KEY=SecretStr("sk-test-123"))
     assert "sk-test-123" not in repr(s) and "sk-test-123" not in str(s.model_dump())
     assert s.AGENT_OPENROUTER_API_KEY.get_secret_value() == "sk-test-123"
+
+
+def test_turn_and_barge_in_settings_pass_through_with_their_defaults():
+    env = _agent_environment()
+    for name in (
+        "AGENT_MIN_ENDPOINTING_DELAY_S",
+        "AGENT_MAX_ENDPOINTING_DELAY_S",
+        "AGENT_MAX_USER_TURN_S",
+        "AGENT_INTERRUPT_MIN_DURATION_S",
+        "AGENT_INTERRUPT_MIN_WORDS",
+        "AGENT_RESUME_FALSE_INTERRUPTION",
+        "AGENT_FALSE_INTERRUPTION_TIMEOUT_S",
+    ):
+        assert name in Settings.model_fields, name
+        value = env[name]
+        assert value.startswith("${" + name + ":-"), value
+        default = value[len(name) + 4 : -1]
+        # the compose default must parse to the setting's own default
+        field = Settings.model_fields[name]
+        assert field.annotation(default if field.annotation is not bool else default == "true") == field.default

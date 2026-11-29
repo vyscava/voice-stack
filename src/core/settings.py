@@ -383,6 +383,26 @@ class Settings(BaseSettings):
     AGENT_MIN_ENDPOINTING_DELAY_S: float = Field(default=0.5, description="Silence that ends a turn.")
     AGENT_MAX_ENDPOINTING_DELAY_S: float = Field(default=3.0, description="Upper bound on that wait.")
     AGENT_MAX_USER_TURN_S: float = Field(default=20.0, description="A turn ends after this long even without silence.")
+    # Barge-in gating: what counts as the caller interrupting the agent. Defaults match
+    # LiveKit's. A noisy room usually wants a longer minimum and a word count (STT-based;
+    # streaming STT gates on interim words, batch STT only at the final transcript).
+    AGENT_INTERRUPT_MIN_DURATION_S: float = Field(
+        default=0.5, ge=0, description="Speech must last this long before it can interrupt the agent."
+    )
+    AGENT_INTERRUPT_MIN_WORDS: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Words the caller must have said before it interrupts. 0 = no word gate. Caution: while the agent is"
+            " speaking or thinking, a whole turn shorter than this (a lone 'yes' or 'stop') is discarded."
+        ),
+    )
+    AGENT_RESUME_FALSE_INTERRUPTION: bool = Field(
+        default=True, description="Pause on a possible interruption and resume if it was not one."
+    )
+    AGENT_FALSE_INTERRUPTION_TIMEOUT_S: float = Field(
+        default=2.0, gt=0, description="Silence after a possible interruption before the agent resumes."
+    )
     # Speculative replies before the turn is final. Applies to the openai brain
     # only: a NATS peer would receive every discarded speculative turn.
     AGENT_PREEMPTIVE_GENERATION: bool = Field(

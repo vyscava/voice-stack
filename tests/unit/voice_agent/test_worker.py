@@ -727,3 +727,37 @@ def test_worker_options_rejects_an_unknown_noise_filter_at_startup():
 
 def test_worker_options_accepts_the_deepfilter_noise_filter():
     worker.worker_options(_settings(AGENT_NOISE_FILTER="deepfilter"))
+
+
+def test_barge_in_gating_reaches_the_interruption_options():
+    th = worker.turn_handling(
+        _settings(
+            AGENT_INTERRUPT_MIN_DURATION_S=0.8,
+            AGENT_INTERRUPT_MIN_WORDS=2,
+            AGENT_RESUME_FALSE_INTERRUPTION=True,
+            AGENT_FALSE_INTERRUPTION_TIMEOUT_S=1.5,
+        )
+    )
+    i = th["interruption"]
+    assert (i["min_duration"], i["min_words"], i["resume_false_interruption"], i["false_interruption_timeout"]) == (
+        0.8,
+        2,
+        True,
+        1.5,
+    )
+
+
+def test_barge_in_defaults_match_livekit():
+    from livekit.agents.voice.turn import _INTERRUPTION_DEFAULTS
+
+    i = worker.turn_handling(_settings())["interruption"]
+    for key in ("min_duration", "min_words", "resume_false_interruption", "false_interruption_timeout"):
+        assert i[key] == _INTERRUPTION_DEFAULTS[key], key
+
+
+@pytest.mark.asyncio
+async def test_session_accepts_the_gated_interruption_options():
+    from livekit.agents import AgentSession
+
+    session = AgentSession(turn_handling=worker.turn_handling(_settings(AGENT_INTERRUPT_MIN_WORDS=2)))
+    assert session.options.interruption["min_words"] == 2
