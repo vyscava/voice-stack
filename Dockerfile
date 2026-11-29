@@ -280,6 +280,17 @@ RUN useradd -m -u 1000 -s /bin/bash voicestack
 WORKDIR /app
 
 COPY --from=builder-agent --chown=voicestack:voicestack /build/.venv /app/.venv
+
+# DeepFilterNet 3 noise filter (AGENT_NOISE_FILTER=deepfilter): the upstream
+# LADSPA build, a self-contained library with the model compiled in (MIT or
+# Apache-2.0). Pinned by checksum; the agent loads it with ctypes.
+ARG DEEPFILTER_VERSION=0.5.6
+ARG DEEPFILTER_SHA256=2ca3205c2911d389604a826a240e745597d50252b5cab81c8248252b335e2236
+RUN mkdir -p /app/lib && \
+    curl -fsSL -o /app/lib/libdeep_filter_ladspa.so \
+      "https://github.com/Rikorose/DeepFilterNet/releases/download/v${DEEPFILTER_VERSION}/libdeep_filter_ladspa-${DEEPFILTER_VERSION}-x86_64-unknown-linux-gnu.so" && \
+    echo "${DEEPFILTER_SHA256}  /app/lib/libdeep_filter_ladspa.so" | sha256sum -c - && \
+    chown -R voicestack:voicestack /app/lib
 COPY --chown=voicestack:voicestack src/ /app/src/
 COPY --chown=voicestack:voicestack scripts/assert_runtime.py /app/scripts/
 

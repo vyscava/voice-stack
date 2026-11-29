@@ -718,3 +718,12 @@ async def test_a_plain_answers_paragraphs_are_not_flushed():
 def test_the_tick_player_exists_when_either_kind_of_tick_is_on(before_words, tool_runs, needed):
     settings = _settings(AGENT_TICKS=before_words, AGENT_TOOL_TICKS=tool_runs)
     assert worker.ticks_needed(settings) is needed
+
+
+def test_worker_options_rejects_an_unknown_noise_filter_at_startup():
+    with pytest.raises(ValueError, match="AGENT_NOISE_FILTER"):
+        worker.worker_options(_settings(AGENT_NOISE_FILTER="rnnoise"))
+
+
+def test_worker_options_accepts_the_deepfilter_noise_filter():
+    worker.worker_options(_settings(AGENT_NOISE_FILTER="deepfilter"))

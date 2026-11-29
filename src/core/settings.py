@@ -318,6 +318,14 @@ class Settings(BaseSettings):
     AGENT_OPENROUTER_API_KEY: SecretStr = Field(
         default=SecretStr(""), description="OpenRouter API key for hosted speech models."
     )
+    # Noise suppression on the caller's audio, before VAD and STT (voice_agent/denoise.py).
+    AGENT_NOISE_FILTER: str = Field(default="off", description="off | deepfilter (DeepFilterNet 3, CPU).")
+    AGENT_NOISE_FILTER_LIB: str = Field(
+        default="/app/lib/libdeep_filter_ladspa.so", description="Path of the DeepFilterNet LADSPA library."
+    )
+    AGENT_NOISE_FILTER_ATTENUATION_DB: float = Field(
+        default=100.0, description="How far the filter may push noise down, in dB (100 = no limit)."
+    )
     AGENT_CALL_CALLER_NAME: str = Field(
         default="", description="Who is calling, named by the built-in fallback opening. Empty = not named."
     )

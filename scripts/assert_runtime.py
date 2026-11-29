@@ -105,6 +105,7 @@ INDEX_HINT = {"cpu": "https://download.pytorch.org/whl/cpu", "cu": "a CUDA index
 CT2_GPU_MARKER = {"cuda": b"libcublas.so.12", "rocm": b"libamdhip64.so"}
 DEFAULT_KOKORO_MODEL = "/app/models/kokoro/kokoro-v1.0.onnx"
 DEFAULT_KOKORO_VOICES = "/app/models/kokoro/voices-v1.0.bin"
+DEFAULT_NOISE_FILTER_LIB = "/app/lib/libdeep_filter_ladspa.so"
 
 # What the slim image must never contain (import names).
 KOKORO_FORBIDDEN = ("torch", "torchaudio", "torchcodec", "whisper", "TTS", "transformers")
@@ -469,6 +470,25 @@ def check_agent(failures: list[str]) -> None:
     print(f"agent modules checked: {', '.join(AGENT_REQUIRED)}")
 
 
+def check_noise_filter(failures: list[str], library: str = DEFAULT_NOISE_FILTER_LIB) -> None:
+    """The noise filter library loads and filters a frame (AGENT_NOISE_FILTER=deepfilter)."""
+    try:
+        import numpy as np
+
+        from voice_agent.denoise import HOP, DeepFilter
+
+        filt = DeepFilter(library, attenuation_limit_db=100.0)
+        out = filt.process(np.zeros(HOP, dtype=np.float32))
+        filt.close()
+    except Exception as exc:  # noqa: BLE001 - every failure is a finding
+        failures.append(f"noise filter {library}: {type(exc).__name__}: {exc}")
+        return
+    if out.shape != (HOP,) or not np.isfinite(out).all():
+        failures.append(f"noise filter {library}: bad output {out.shape}")
+        return
+    print(f"noise filter ok: {library}")
+
+
 def check_stream(failures: list[str]) -> None:
     """The ``stream`` extra (streaming ASR): the model classes, librosa and a WORKING lingua.
 
@@ -560,6 +580,7 @@ def checks_asr_cuda(failures: list[str]) -> None:
 
 def checks_agent(failures: list[str]) -> None:
     check_agent(failures)
+    check_noise_filter(failures)
     check_absent(failures, AGENT_FORBIDDEN)
 
 

@@ -20,12 +20,15 @@ from typing import Any
 
 from livekit import rtc
 from livekit.agents import Agent, AgentSession, FlushSentinel, JobContext, JobExecutorType, WorkerOptions, stt
+from livekit.agents.voice import room_io
 from livekit.agents.voice.background_audio import BackgroundAudioPlayer
 from livekit.plugins import openai, silero
 
 from core.settings import Settings, get_settings
 from voice_agent import metrics
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
+from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
+from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode
 from voice_agent.fallback_stt import FallbackBatchSTT
 from voice_agent.fillers import Filler, FillerPicker, parse_phrases
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
@@ -323,15 +326,40 @@ async def entrypoint(ctx: JobContext) -> None:
 
     metrics.CALLS.inc()
     logger.info(f"voice call started: {call_id}")
-    await session.start(room=ctx.room, agent=agent)
+    if noise_filter_mode(settings.AGENT_NOISE_FILTER) == "deepfilter":
+        # The filter runs at 48 kHz only, so the room input is asked for 48 kHz mono.
+        await session.start(
+            room=ctx.room,
+            agent=agent,
+            room_options=room_io.RoomOptions(audio_input=room_io.AudioInputOptions(sample_rate=DENOISE_RATE)),
+        )
+        source = session.input.audio
+        if source is None:  # never cost a call: go on without the filter
+            logger.warning("noise filter off: the session has no audio input")
+            metrics.NOISE_FILTER_FAILURES.labels(reason="no_input").inc()
+        else:
+            denoised = DenoisedAudioInput(source, lambda: make_deepfilter(settings))
+            session.input.audio = denoised
+
+            async def _close_filter() -> None:
+                denoised.close()
+
+            ctx.add_shutdown_callback(_close_filter)
+    else:
+        await session.start(room=ctx.room, agent=agent)
     if outbound is not None:
         await run_outbound(ctx, session, settings, outbound, brain=brain)
     elif settings.AGENT_GREETING:
         await session.say(settings.AGENT_GREETING)
 
 
+def make_deepfilter(settings: Settings) -> DeepFilter:
+    return DeepFilter(settings.AGENT_NOISE_FILTER_LIB, attenuation_limit_db=settings.AGENT_NOISE_FILTER_ATTENUATION_DB)
+
+
 def worker_options(settings: Settings) -> WorkerOptions:
     stt_mode(settings)  # a typo fails at startup, not on every call
+    noise_filter_mode(settings.AGENT_NOISE_FILTER)
     # Threads, not processes: calls share one VAD model and one metrics registry.
     return WorkerOptions(
         entrypoint_fnc=entrypoint,
