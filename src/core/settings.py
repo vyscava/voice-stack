@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -312,6 +312,11 @@ class Settings(BaseSettings):
     AGENT_CALL_OPENING_FALLBACK: str = Field(
         default="",
         description="Fallback opening; {reason} and {name} are filled in. Empty = built-in line.",
+    )
+    # Hosted speech models (OpenRouter): read by scripts/bench_audio.py today, and by
+    # the audio brain once it lands. Never logged.
+    AGENT_OPENROUTER_API_KEY: SecretStr = Field(
+        default=SecretStr(""), description="OpenRouter API key for hosted speech models."
     )
     AGENT_CALL_CALLER_NAME: str = Field(
         default="", description="Who is calling, named by the built-in fallback opening. Empty = not named."

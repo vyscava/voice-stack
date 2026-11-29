@@ -123,3 +123,17 @@ def test_the_deploy_ticks_through_long_tool_runs():
     assert env["AGENT_TOOL_TICKS"] == "${AGENT_TOOL_TICKS:-true}"
     assert env["AGENT_TOOL_TICKS_DELAY_S"] == "${AGENT_TOOL_TICKS_DELAY_S:-2.0}"
     assert {"AGENT_TOOL_TICKS", "AGENT_TOOL_TICKS_DELAY_S"} <= set(Settings.model_fields)
+
+
+def test_hosted_speech_key_passes_through_and_defaults_empty():
+    # Empty by default: nothing hosted is called unless the deployment sets a key.
+    assert "AGENT_OPENROUTER_API_KEY" in Settings.model_fields
+    assert _agent_environment()["AGENT_OPENROUTER_API_KEY"] == "${AGENT_OPENROUTER_API_KEY:-}"
+
+
+def test_hosted_speech_key_is_secret_in_settings_dumps():
+    from pydantic import SecretStr
+
+    s = Settings(AGENT_OPENROUTER_API_KEY=SecretStr("sk-test-123"))
+    assert "sk-test-123" not in repr(s) and "sk-test-123" not in str(s.model_dump())
+    assert s.AGENT_OPENROUTER_API_KEY.get_secret_value() == "sk-test-123"
