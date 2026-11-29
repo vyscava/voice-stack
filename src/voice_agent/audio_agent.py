@@ -38,7 +38,6 @@ from voice_agent import metrics
 from voice_agent.audio_brain import (
     ASK_TOOL,
     ASK_TOOL_NAME,
-    SAMPLE_RATE,
     AudioError,
     AudioTurn,
     Pcm,
@@ -46,6 +45,7 @@ from voice_agent.audio_brain import (
     build_audio_turn,
 )
 from voice_agent.audio_persona import PersonaCache, shared_persona
+from voice_agent.audio_queue import FrameBuilder, Segment, TurnChannel, current_speech_handle
 from voice_agent.brains import Brain, Turn, history_from_chat_items
 from voice_agent.worker import VoiceAgent, apology_for
 
@@ -53,49 +53,7 @@ logger = logging.getLogger("voice_agent")
 
 MAX_FAILURES = 3  # consecutive turns that failed before any audio: then the cascade for the call
 MAX_TOOL_ROUNDS = 2
-FRAME_MS = 20
-
-
-class TurnChannel:
-    """What one audio turn plays, in order. ``claimed`` once its tts_node has it."""
-
-    def __init__(self) -> None:
-        self.queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-        self.claimed = False
-
-    def put(self, kind: str, value: Any = None) -> None:
-        self.queue.put_nowait((kind, value))
-
-    def end(self) -> None:
-        """Nothing more will play: drop what is queued, release a waiting tts_node."""
-        while not self.queue.empty():
-            self.queue.get_nowait()
-        self.put("end")
-
-
-class FrameBuilder:
-    """PCM16 mono bytes in pieces of any size -> 20 ms ``AudioFrame``s (the rest waits for more)."""
-
-    def __init__(self, sample_rate: int = SAMPLE_RATE) -> None:
-        self._rate = sample_rate
-        self._size = sample_rate * FRAME_MS // 1000 * 2
-        self._buf = bytearray()
-
-    def _frame(self, data: bytes) -> rtc.AudioFrame:
-        return rtc.AudioFrame(data, self._rate, 1, len(data) // 2)
-
-    def push(self, data: bytes) -> list[rtc.AudioFrame]:
-        self._buf += data
-        frames = []
-        while len(self._buf) >= self._size:
-            frames.append(self._frame(bytes(self._buf[: self._size])))
-            del self._buf[: self._size]
-        return frames
-
-    def flush(self) -> list[rtc.AudioFrame]:
-        whole = len(self._buf) // 2 * 2
-        data, self._buf = bytes(self._buf[:whole]), bytearray()
-        return [self._frame(data)] if data else []
+MAX_QUESTION_CHARS = 2000
 
 
 class _Fallback(Exception):
@@ -110,9 +68,12 @@ class _Turn:
     def __init__(self, number: int) -> None:
         self.number = number
         self.started = time.monotonic()
-        self.spoke = False
+        self.spoke = False  # audio began at some point in the turn (the latency is observed once)
+        self.said = False  # some text went to LiveKit: without any it never starts the tts_node
         self.tool_ran = False
         self.answer: str | None = None  # the inner brain's last answer
+        self.result = ""  # the last tool result
+        self.ask_ok = True  # the last ask_assistant got an answer
         self.failed = False  # ended with an apology or an error after audio began
         self.held: list[str] = []  # transcript not yet released: it is shown only once audio exists
 
@@ -141,7 +102,9 @@ class AudioVoiceAgent(VoiceAgent):
             async for chunk in super().llm_node(chat_ctx, tools, model_settings):
                 yield chunk
             return
-        channel = TurnChannel()
+        # Registered before the first await: LiveKit starts this speech's tts_node after the llm
+        # task, and the tts_node finds the channel by the speech handle both tasks share.
+        channel = TurnChannel(current_speech_handle())
         self._channels.append(channel)
         self._turn_id += 1
         turn = _Turn(self._turn_id)
@@ -183,10 +146,8 @@ class AudioVoiceAgent(VoiceAgent):
             return
         self._turn_id -= 1  # the cascade numbers its own turn
         async for chunk in super().llm_node(chat_ctx, tools, model_settings):
-            if isinstance(chunk, FlushSentinel):
-                channel.put("tts", chunk)
-            else:
-                channel.put("tts", chunk)
+            channel.put("tts", chunk)
+            if not isinstance(chunk, FlushSentinel):
                 yield chunk
 
     def _messages(self, history: list[Turn]) -> list[dict[str, Any]]:
@@ -195,31 +156,37 @@ class AudioVoiceAgent(VoiceAgent):
         ]
 
     async def _run(self, history: list[Turn], channel: TurnChannel, turn: _Turn) -> AsyncGenerator[str, None]:
-        """Yield the transcript while queueing the audio. Raises ``_Fallback`` before any audio."""
+        """Yield the transcript while queueing the audio. Raises ``_Fallback`` when a round has no audio."""
         messages = self._messages(history)
         for round_ in range(MAX_TOOL_ROUNDS + 1):
             calls: list[ToolCall] = []
+            round_audio = False  # audio per ROUND: a preamble before a tool says nothing about the answer
             offered = [ASK_TOOL] if round_ < MAX_TOOL_ROUNDS else None
             try:
                 async with contextlib.aclosing(self._audio.stream(messages, offered)) as events:
-                    async for event in self._with_deadline(events, turn):
+                    async for event in self._with_deadline(events):
                         if isinstance(event, ToolCall):
                             calls.append(event)
                         elif isinstance(event, Pcm):
-                            for text in self._release(turn):
-                                yield text
+                            if not round_audio:
+                                round_audio = True
+                                for text in self._release(turn):
+                                    turn.said = True
+                                    yield text
                             channel.put("pcm", event.data)
-                        elif turn.spoke:
+                        elif round_audio:
+                            turn.said = True
                             yield event.text
                         else:
                             turn.held.append(event.text)
-                if not calls and not turn.spoke:
+                if not calls and not round_audio:
                     raise AudioError("the model answered with no audio")
             except AudioError as exc:
                 logger.warning(f"audio turn failed: {exc}")
-                if turn.spoke:  # mid-sentence: end quietly, as a failing brain does
+                if round_audio:  # mid-sentence: end quietly, as a failing brain does
                     turn.failed = True
                     return
+                # No audio from this round: the cascade, or the inner brain's answer when it has one.
                 raise _Fallback(turn.answer) from None
             if not calls:
                 return
@@ -236,28 +203,29 @@ class AudioVoiceAgent(VoiceAgent):
             turn.held.clear()  # words said before a tool are not part of the answer
             for call in calls:
                 turn.tool_ran = True
-                result = await self._tool_result(call, channel, turn)
-                if result is None:  # the inner brain failed: the apology was queued
+                async with contextlib.aclosing(self._tool_result(call, channel, turn)) as lines:
+                    async for line in lines:
+                        turn.said = True
+                        yield line
+                if not turn.ask_ok:  # the inner brain failed: the apology is queued and said
                     turn.failed = True
-                    yield self._apology(channel)
                     return
-                turn.answer = result
-                messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": turn.result})
 
     def _release(self, turn: _Turn) -> list[str]:
-        """First audio: the held transcript is released and the latency recorded."""
-        if turn.spoke:
-            return []
-        turn.spoke = True
-        metrics.STAGE_SECONDS.labels(stage="audio_first_audio").observe(time.monotonic() - turn.started)
+        """A round's first audio: the held transcript is released (a space if there is none, so
+        LiveKit still starts the tts_node) and the turn's first-audio latency recorded."""
+        if not turn.spoke:
+            turn.spoke = True
+            metrics.STAGE_SECONDS.labels(stage="audio_first_audio").observe(time.monotonic() - turn.started)
         held, turn.held = turn.held, []
-        return held
+        return held or ([] if turn.said else [" "])
 
-    async def _with_deadline(self, events: AsyncIterator[Any], turn: _Turn) -> AsyncIterator[Any]:
+    async def _with_deadline(self, events: AsyncIterator[Any]) -> AsyncIterator[Any]:
         """``events``, with AGENT_AUDIO_TIMEOUT_S for the first audio or tool call of the request."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._settings.AGENT_AUDIO_TIMEOUT_S
-        armed = not turn.spoke
+        armed = True
         iterator = events.__aiter__()
         while True:
             try:
@@ -273,19 +241,29 @@ class AudioVoiceAgent(VoiceAgent):
 
     # ---- ask_assistant -------------------------------------------------------------------
 
-    async def _tool_result(self, call: ToolCall, channel: TurnChannel, turn: _Turn) -> str | None:
+    async def _tool_result(self, call: ToolCall, channel: TurnChannel, turn: _Turn) -> AsyncGenerator[str, None]:
+        """Run one tool call: sets ``turn.result`` (and ``turn.ask_ok``), yields the filler lines said meanwhile."""
+        turn.ask_ok = True
         if call.name != ASK_TOOL_NAME:
-            return f"Unknown tool {call.name}."
+            turn.result = f"Unknown tool {call.name}."
+            return
         try:
-            question = str(json.loads(call.arguments).get("question") or "")
+            question = str(json.loads(call.arguments).get("question") or "").strip()
         except (ValueError, AttributeError):
             question = ""
-        if not question.strip():
-            return "No question was given."
-        return await self._ask(question, channel, turn)
+        if not question:
+            turn.result = "No question was given."
+            return
+        async with contextlib.aclosing(self._ask(question[:MAX_QUESTION_CHARS], channel, turn)) as lines:
+            async for line in lines:
+                yield line
 
-    async def _ask(self, question: str, channel: TurnChannel, turn: _Turn) -> str | None:
-        """Run the regular brain; say the think line, then a progress line, while it works. None = failed."""
+    async def _ask(self, question: str, channel: TurnChannel, turn: _Turn) -> AsyncGenerator[str, None]:
+        """Run the regular brain, saying the think line and then a progress line while it works.
+
+        Each line is queued for TTS and also yielded as text, as the cascade does, so LiveKit's
+        transcript matches the audio. On failure ``turn.ask_ok`` is False and the apology is yielded.
+        """
         s, lang = self._settings, self.language
         task = asyncio.ensure_future(
             ask_inner(self._brain, question, call_id=self._call_id, turn_id=turn.number, language=lang)
@@ -304,36 +282,40 @@ class AudioVoiceAgent(VoiceAgent):
                 limit = s.AGENT_BRAIN_TIMEOUT_S if timed_out else stages[0][0]
                 done, _ = await asyncio.wait({task}, timeout=max(0.0, started + limit - loop.time()))
                 if done:
-                    return task.result() or "I have no answer for that."
+                    turn.result = task.result() or "I have no answer for that."
+                    turn.answer = turn.result
+                    return
                 if timed_out:
                     metrics.BRAIN_FAILURES.labels(kind="timeout").inc()
-                    return None
+                    raise TimeoutError
                 line = stages.pop(0)[1]()
                 if line:
                     metrics.FILLERS.labels(kind=line.kind).inc()
                     channel.put("tts", str(line) + " ")
-                    channel.put("tts", FlushSentinel())  # end the segment: the sentence tokenizer would hold it
-        except Exception:  # noqa: BLE001 - the inner brain failing is a spoken apology, not a crash
-            logger.exception("ask_assistant: the inner brain failed")
-            metrics.BRAIN_FAILURES.labels(kind="error").inc()
-            return None
+                    channel.put("tts", FlushSentinel())  # end that line: the TTS speaks it now
+                    yield str(line) + " "
+        except Exception as exc:  # noqa: BLE001 - the inner brain failing is a spoken apology, not a crash
+            if not isinstance(exc, TimeoutError):
+                logger.exception("ask_assistant: the inner brain failed")
+                metrics.BRAIN_FAILURES.labels(kind="error").inc()
+            turn.ask_ok = False
+            text = apology_for(s, lang)
+            channel.put("tts", text)
+            yield text
         finally:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    def _apology(self, channel: TurnChannel) -> str:
-        text = apology_for(self._settings, self.language)
-        channel.put("tts", text)
-        return text
-
     # ---- tts_node: play the queue -------------------------------------------------------
 
     def _claim(self) -> TurnChannel | None:
-        while self._channels:
-            channel = self._channels.popleft()
-            if not channel.claimed:
+        """This speech's channel. With a known speech a ``say`` finds none (plain TTS) and never takes a turn's."""
+        handle = current_speech_handle()
+        for channel in self._channels:
+            if not channel.claimed and (handle is None or channel.handle is handle):
                 channel.claimed = True
+                self._channels.remove(channel)
                 return channel
         return None
 
@@ -361,9 +343,11 @@ class AudioVoiceAgent(VoiceAgent):
                     for frame in frames.push(value):
                         yield frame
                     continue
+                if isinstance(value, FlushSentinel):
+                    continue  # a line's end with nothing before it
                 for frame in frames.flush():
                     yield frame
-                segment = _Segment(channel, (kind, value))
+                segment = Segment(channel, (kind, value))
                 async for frame in super().tts_node(segment.texts(), model_settings):
                     yield frame
                 item = segment.stopped_on
@@ -373,22 +357,6 @@ class AudioVoiceAgent(VoiceAgent):
             drainer.cancel()
             await asyncio.gather(drainer, return_exceptions=True)
             channel.end()  # whatever is still queued will not be played
-
-
-class _Segment:
-    """Consecutive ``tts`` items as one text stream for the TTS; the item that ends it is kept."""
-
-    def __init__(self, channel: TurnChannel, first: tuple[str, Any]) -> None:
-        self._channel = channel
-        self._first: tuple[str, Any] | None = first
-        self.stopped_on: tuple[str, Any] | None = None
-
-    async def texts(self) -> AsyncIterator[Any]:
-        item = self._first
-        while item is not None and item[0] == "tts":
-            yield item[1]
-            item = await self._channel.queue.get()
-        self.stopped_on = item
 
 
 def build_audio_agent(

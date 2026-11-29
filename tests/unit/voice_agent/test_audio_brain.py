@@ -188,3 +188,23 @@ async def test_the_refresher_retries_after_a_failure_and_then_waits_the_ttl():
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert cache.prompt().startswith("Persona B.") and Flaky.calls == 2
+
+
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("https://openrouter.ai/api/v1", True),
+        ("http://localhost:8080/v1", True),
+        ("http://127.0.0.1:9/v1", True),
+        ("http://openrouter.example/api/v1", False),
+        ("ftp://openrouter.ai", False),
+        ("openrouter.ai/api/v1", False),
+    ],
+)
+def test_the_base_url_must_be_https_unless_loopback(url, ok):
+    s = _settings(AGENT_BRAIN="audio", AGENT_OPENROUTER_API_KEY=SecretStr(KEY), AGENT_OPENROUTER_BASE_URL=url)
+    if ok:
+        worker.worker_options(s)
+    else:
+        with pytest.raises(ValueError, match="AGENT_OPENROUTER_BASE_URL"):
+            worker.worker_options(s)

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from livekit import rtc
-from livekit.agents import FlushSentinel
+from livekit.agents import FlushSentinel, tts
+from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 
 from core.settings import Settings
 from tests.unit.voice_agent.audio_fakes import KEY, FakeAudio, Pieces, audio_turn, b64, chat_ctx, delta, failing, sse
@@ -148,7 +150,8 @@ async def test_a_filler_is_queued_while_the_inner_brain_works_and_before_the_ans
     audio = FakeAudio([ASK], [Transcript("Done."), Pcm(b"\x07\x00" * 8)])
     agent = make(audio, Inner(delay=0.2))
     fillers = metrics.FILLERS.labels(kind="think")._value.get()
-    assert await run(agent) == ["Done."]  # the filler is not transcript: it never reaches the chat history
+    # the filler is text too (as in the cascade), so LiveKit's transcript matches the audio
+    assert await run(agent) == ["Hmm, let me think. ", "Done."]
     assert shape(queued(agent)) == [
         ("tts", "Hmm, let me think. "),
         ("tts", "<flush>"),
@@ -390,7 +393,7 @@ async def test_tts_node_synthesizes_tts_items_and_plays_pcm_in_order(monkeypatch
     channel.put("tts", "And a closing line.")
     channel.put("end")
     frames = [f async for f in agent.tts_node(text_stream("ignored transcript"), None)]
-    assert spoken == [["Hmm, let me think. ", flush], ["And a closing line."]]
+    assert spoken == [["Hmm, let me think. "], ["And a closing line."]]  # a flush ends the segment, unpassed
     assert len(frames) == 3  # tts frame, the pcm frame, tts frame
     assert bytes(frames[1].data) == b"\x05\x00" * 480  # the model's audio sat between the two lines
 
@@ -428,3 +431,210 @@ async def test_the_stale_channel_of_a_turn_that_never_spoke_is_not_stolen_by_a_l
     await run(agent)  # no tts_node ever ran for this turn
     await run(agent)  # the next turn replaces it
     assert len(agent._channels) == 1
+
+
+# ---- review fixes ---------------------------------------------------------------------
+
+
+class RecordingTTS(tts.TTS):
+    """A minimal streaming TTS: one frame per pushed text, one segment per stream."""
+
+    def __init__(self) -> None:
+        super().__init__(capabilities=tts.TTSCapabilities(streaming=True), sample_rate=24000, num_channels=1)
+        self.spoken: list[str] = []
+
+    def synthesize(self, text, *, conn_options=None):  # pragma: no cover - never used
+        raise NotImplementedError
+
+    def stream(self, *, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+        return _RecordingStream(tts=self, conn_options=conn_options)
+
+
+class _RecordingStream(tts.SynthesizeStream):
+    async def _run(self, output_emitter):
+        output_emitter.initialize(request_id="r", sample_rate=24000, num_channels=1, mime_type="audio/pcm", stream=True)
+        output_emitter.start_segment(segment_id="s")
+        words = [item async for item in self._input_ch if isinstance(item, str)]
+        self._tts.spoken.append("".join(words))
+        output_emitter.push(b"\x09\x00" * 480)
+        output_emitter.end_segment()
+
+
+def real_tts_agent(monkeypatch, fake_tts):
+    agent = make(FakeAudio())
+    activity = SimpleNamespace(
+        tts=fake_tts,
+        session=SimpleNamespace(conn_options=SimpleNamespace(tts_conn_options=DEFAULT_API_CONNECT_OPTIONS)),
+        _resolve_expressive_options=lambda: None,
+    )
+    monkeypatch.setattr(agent, "_get_activity_or_raise", lambda: activity)
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_a_filler_and_its_flush_go_through_livekits_real_default_tts_node(monkeypatch):
+    """The real Agent.default.tts_node raises TypeError on a FlushSentinel (push_text takes strings)."""
+    fake = RecordingTTS()
+    agent = real_tts_agent(monkeypatch, fake)
+    channel = audio_agent.TurnChannel()
+    agent._channels.append(channel)
+    channel.put("tts", "Hmm, let me think. ")
+    channel.put("tts", FlushSentinel())
+    channel.put("pcm", b"\x05\x00" * 480)
+    channel.put("tts", "Still checking. ")
+    channel.put("tts", FlushSentinel())
+    channel.put("tts", "Done.")
+    channel.put("end")
+
+    async def play():
+        return [f async for f in agent.tts_node(text_stream("transcript"), None)]
+
+    frames = await asyncio.wait_for(play(), 5)  # a dead forward task would hang here
+    assert fake.spoken == ["Hmm, let me think. ", "Still checking. ", "Done."]
+    # in order: the filler, the model's audio, the progress line, the closing line
+    assert b"".join(bytes(f.data) for f in frames) == (
+        b"\x09\x00" * 480 + b"\x05\x00" * 480 + b"\x09\x00" * 480 + b"\x09\x00" * 480
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_cascade_fallbacks_flushes_reach_the_real_tts_as_segment_ends(monkeypatch):
+    fake = RecordingTTS()
+
+    class Flushing(Inner):
+        async def reply(self, history, *, call_id, turn_id, language):
+            yield "First."
+            yield FlushSentinel()
+            yield "Second."
+
+    agent = real_tts_agent(monkeypatch, fake)
+    agent._brain = Flushing()
+    agent._audio = FakeAudio(failing())
+    agent._settings = _settings(AGENT_ACK_AFTER_S=0, AGENT_FILLER_AFTER_S=0)
+    await run(agent)
+
+    async def play():
+        return [f async for f in agent.tts_node(text_stream("x"), None)]
+
+    await asyncio.wait_for(play(), 5)
+    assert fake.spoken == ["First.", "Second."]
+
+
+@pytest.mark.asyncio
+async def test_a_post_tool_round_without_audio_speaks_the_inner_answer_and_counts_as_a_failure():
+    audio = FakeAudio([Transcript("Let me check."), Pcm(b"\x01\x00" * 4), ASK], [Transcript("words only")])
+    agent = make(audio, Inner("It finished."), AGENT_ACK_AFTER_S=0)
+    before = audio_count("fallback")
+    out = await run(agent)
+    assert out[-1] == "It finished." and "words only" not in out
+    assert shape(queued(agent)) == [("pcm", b"\x01\x00" * 4), ("tts", "It finished."), ("end", None)]
+    assert agent._failures == 1 and audio_count("fallback") == before + 1
+
+
+@pytest.mark.asyncio
+async def test_a_post_tool_audio_error_speaks_the_answer_and_counts_toward_the_sticky_fallback():
+    scripts = [
+        [
+            Transcript("Checking."),
+            Pcm(b"\x01\x00" * 4),
+            ASK,
+        ]
+        for _ in range(1)
+    ]
+    audio = FakeAudio(*([scripts[0], failing()] * 3))
+    agent = make(audio, Inner("It finished."), AGENT_ACK_AFTER_S=0)
+    for _ in range(3):
+        assert (await run(agent))[-1] == "It finished."
+    assert agent._failures == 3
+    await run(agent)  # sticky: the audio model is not asked again
+    assert len(audio.requests) == 6
+
+
+@pytest.mark.asyncio
+async def test_audio_without_any_transcript_still_gives_livekit_text_so_tts_node_starts():
+    agent = make(FakeAudio([Pcm(b"\x01\x00" * 4), Pcm(b"\x02\x00" * 4)]))
+    assert await run(agent) == [" "]  # one space, at the first audio, not at the end
+    assert [k for k, _ in queued(agent)] == ["pcm", "pcm", "end"]
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_chunk_is_an_audio_error_that_falls_back():
+    from voice_agent.audio_brain import AudioError
+
+    for bad in (
+        {"choices": [{"delta": {"tool_calls": [{"index": "x"}]}}]},
+        {"choices": [{"delta": {"audio": "not a dict"}}]},
+        {"choices": [None]},
+        {"choices": [{"delta": {"audio": {"data": "!!!!"}}}]},
+    ):
+        turn = audio_turn(lambda r, bad=bad: httpx.Response(200, content=sse(bad)))
+        with pytest.raises(AudioError, match="malformed|base64"):
+            _ = [e async for e in turn.stream([])]
+    turn = audio_turn(lambda r: httpx.Response(200, content=sse({"choices": [None]})))
+    agent = AudioVoiceAgent(
+        audio=turn,
+        persona=PersonaCache(default="p", ttl_s=1),
+        brain=Inner("Cascade."),
+        settings=_settings(AGENT_ACK_AFTER_S=0),
+        call_id="c",
+    )
+    assert await run(agent) == ["Cascade."]
+
+
+@pytest.mark.asyncio
+async def test_a_stream_error_and_a_bad_url_are_audio_errors():
+    from voice_agent.audio_brain import AudioError
+
+    def handler(request):
+        raise httpx.ReadError("cut")
+
+    with pytest.raises(AudioError):
+        _ = [e async for e in audio_turn(handler).stream([])]
+
+    def bad_url(request):
+        raise httpx.InvalidURL("nope")
+
+    with pytest.raises(AudioError):
+        _ = [e async for e in audio_turn(bad_url).stream([])]
+
+    def stream_error(request):
+        raise httpx.StreamConsumed()
+
+    with pytest.raises(AudioError):
+        _ = [e async for e in audio_turn(stream_error).stream([])]
+
+
+@pytest.mark.asyncio
+async def test_a_say_during_a_turn_never_takes_the_turns_channel(monkeypatch):
+    """Channels are keyed to the LiveKit speech: a session.say has another handle and gets the plain TTS."""
+    from livekit.agents.voice.agent_activity import _SpeechHandleContextVar
+
+    received: list[str] = []
+
+    async def fake_tts(self, text, model_settings):
+        received.extend([t async for t in text])
+        yield rtc.AudioFrame(b"\x00\x00" * 480, 24000, 1, 480)
+
+    monkeypatch.setattr(worker.VoiceAgent, "tts_node", fake_tts)
+    agent = make(FakeAudio([Pcm(b"\x00\x00" * 480)]))
+    reply_speech, say_speech = object(), object()
+    token = _SpeechHandleContextVar.set(reply_speech)
+    await run(agent)  # the turn's llm_node, under its speech
+    assert agent._channels[0].handle is reply_speech
+    _SpeechHandleContextVar.set(say_speech)
+    frames = [f async for f in agent.tts_node(text_stream("Opening line."), None)]
+    assert received == ["Opening line."] and len(frames) == 1
+    assert len(agent._channels) == 1  # the turn's channel is still there
+    _SpeechHandleContextVar.set(reply_speech)
+    played = [f async for f in agent.tts_node(text_stream("transcript"), None)]
+    assert len(played) == 1 and not agent._channels  # now claimed by its own speech
+    _SpeechHandleContextVar.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_the_question_for_the_inner_brain_is_capped():
+    big = ToolCall("c1", "ask_assistant", json.dumps({"question": "q" * 5000}))
+    inner = Inner()
+    agent = make(FakeAudio([big], [Pcm(b"\x00\x00")]), inner, AGENT_ACK_AFTER_S=0)
+    await run(agent)
+    assert len(inner.seen[0][0][0].text) == 2000

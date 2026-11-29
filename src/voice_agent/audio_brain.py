@@ -18,6 +18,7 @@ import logging
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -28,6 +29,7 @@ logger = logging.getLogger("voice_agent")
 
 SAMPLE_RATE = 24000  # what the model sends: PCM16, mono
 INNER_BRAINS = ("openai", "nats")
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 
 ASK_TOOL_NAME = "ask_assistant"
 ASK_TOOL: dict[str, Any] = {
@@ -82,7 +84,7 @@ class Base64Pcm:
         buffered = self._rest + piece
         cut = len(buffered) // 4 * 4
         self._rest = buffered[cut:]
-        return base64.b64decode(buffered[:cut]) if cut else b""
+        return base64.b64decode(buffered[:cut], validate=True) if cut else b""
 
 
 class AudioTurn:
@@ -129,7 +131,7 @@ class AudioTurn:
                         break
                     for event in self._events(data, decoder, calls):
                         yield event
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL) as exc:
             raise AudioError(self.scrub(f"audio request failed: {type(exc).__name__}: {exc}")) from None
         for index in sorted(calls):  # the stream is closed: a call is complete only at its end
             call = calls[index]
@@ -141,6 +143,14 @@ class AudioTurn:
         except ValueError:
             logger.warning(f"audio stream: skipped an unreadable chunk: {self.scrub(data[:80])!r}")
             return []
+        try:
+            return self._parse(obj, decoder, calls)
+        except AudioError:
+            raise
+        except (TypeError, ValueError, AttributeError, KeyError):
+            raise AudioError("audio stream carried a malformed chunk") from None
+
+    def _parse(self, obj: Any, decoder: Base64Pcm, calls: dict[int, dict[str, str]]) -> list[AudioEvent]:
         if not isinstance(obj, dict):
             return []
         if obj.get("error"):
@@ -152,10 +162,7 @@ class AudioTurn:
             if audio.get("transcript"):
                 events.append(Transcript(str(audio["transcript"])))
             if audio.get("data"):
-                try:
-                    pcm = decoder.feed(str(audio["data"]))
-                except ValueError:
-                    raise AudioError("audio stream carried invalid base64") from None
+                pcm = decoder.feed(str(audio["data"]))
                 if pcm:
                     events.append(Pcm(pcm))
             if delta.get("content"):  # a text-only delta: the words, with no audio of their own
@@ -178,6 +185,10 @@ def check_audio_settings(settings: Settings) -> None:
     """Fail at worker start, not on the first call: a key is needed and the inner brain must be a real one."""
     if not settings.AGENT_OPENROUTER_API_KEY.get_secret_value().strip():
         raise ValueError("AGENT_BRAIN=audio needs AGENT_OPENROUTER_API_KEY")
+    url = urlsplit(settings.AGENT_OPENROUTER_BASE_URL.strip())
+    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in LOOPBACK_HOSTS):
+        # The bearer key is sent there: never in clear text over a network.
+        raise ValueError("AGENT_OPENROUTER_BASE_URL must be https (http only for a loopback host)")
     inner = settings.AGENT_BRAIN_INNER.strip().lower()
     if inner not in INNER_BRAINS:
         raise ValueError(f"unknown AGENT_BRAIN_INNER {settings.AGENT_BRAIN_INNER!r}: expected 'openai' or 'nats'")
