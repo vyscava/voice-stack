@@ -37,7 +37,11 @@ interrupt. See ``voice_agent.barge_in`` for what the model does not cover.
 
 A manifest is a JSON list of ``{"path": "a.wav", "expect_interrupt": false, "label": "tv"}``,
 plus an optional ``"caller_start_s"`` for a caller who cuts in over background speech
-(the clip counts as caught only if the caller's own speech passes the gate);
+and an optional ``"baseline": "bg.wav"``, the same background without the caller
+(replayed too, never scored on its own). Such a clip counts as caught only if the mix
+triggers and the baseline does NOT under the same config; if the background alone
+triggers, the clip is "masked" (VAD merges background and caller into one segment, so
+a trigger proves nothing about the caller);
 relative paths resolve against the manifest's directory. A clip that fails is
 recorded with its error and left out of the scores; the run continues.
 """
@@ -130,6 +134,8 @@ def resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
         chunk = pcm[i : i + step]
         frames.extend(resampler.push(rtc.AudioFrame(chunk.tobytes(), src, 1, len(chunk))))
     frames.extend(resampler.flush())
+    if not frames:  # input too short for the resampler to emit anything
+        return np.zeros(n, dtype=np.float32)
     out = np.concatenate([np.frombuffer(f.data, dtype=np.int16) for f in frames]).astype(np.float32) / 32767.0
     return np.pad(out, (0, max(0, n - len(out))))[:n]
 
@@ -216,6 +222,7 @@ class ClipSpec:
     expect_interrupt: bool
     label: str
     caller_start_s: float | None = None
+    baseline: Path | None = None  # the same background without the caller
 
     @property
     def name(self) -> str:
@@ -234,12 +241,20 @@ def parse_manifest(text: str, base_dir: Path) -> list[ClipSpec]:
         start = item.get("caller_start_s")
         if start is not None and (isinstance(start, bool) or not isinstance(start, int | float)):
             raise ValueError(f"manifest entry {i}: 'caller_start_s' must be a number")
+        baseline = item.get("baseline")
+        if baseline is not None and not isinstance(baseline, str):
+            raise ValueError(f"manifest entry {i}: 'baseline' must be a path")
+
+        def resolve(raw: Path) -> Path:
+            return raw if raw.is_absolute() else base_dir / raw
+
         clips.append(
             ClipSpec(
-                path if path.is_absolute() else base_dir / path,
+                resolve(path),
                 item["expect_interrupt"],
                 str(item.get("label", "")),
                 None if start is None else float(start),
+                None if baseline is None else resolve(Path(baseline)),
             )
         )
     return clips
@@ -302,27 +317,35 @@ def transcribe(client: httpx.Client, url: str, model: str, wav: bytes) -> str:
     return str(resp.json().get("text", "")).strip()
 
 
+def replay_audio(
+    path: Path, vad: Any, client: httpx.Client, asr_url: str, asr_model: str, denoise_lib: str | None
+) -> tuple[float, list[dict]]:
+    """Decode, optionally denoise, find speech and transcribe each segment: (duration_s, segments)."""
+    x, rate = decode_wav(path.read_bytes())
+    x16 = resample(x, rate, VAD_RATE)
+    if denoise_lib:
+        x16 = denoise(x16, denoise_lib)
+    segments = []
+    for start, end, gate in asyncio.run(detect_speech(vad, x16)):
+        a = max(0, int((start - ASR_PAD_S) * VAD_RATE))
+        b = min(len(x16), int((end + ASR_PAD_S) * VAD_RATE))
+        text = transcribe(client, asr_url, asr_model, encode_wav(x16[a:b], VAD_RATE))
+        words = len(split_words(text, split_character=True))
+        segments.append({"start_s": start, "end_s": end, "gate_s": gate, "words": words, "text": text})
+    return len(x16) / VAD_RATE, segments
+
+
 def replay_clip(
     spec: ClipSpec, vad: Any, client: httpx.Client, asr_url: str, asr_model: str, denoise_lib: str | None
 ) -> dict:
-    """Decode, optionally denoise, find speech and transcribe each segment. Never raises."""
+    """Replay a clip, and its background-only baseline if it has one. Never raises."""
     out: dict = {"name": spec.name, "label": spec.label, "expect_interrupt": spec.expect_interrupt}
     if spec.caller_start_s is not None:
         out["caller_start_s"] = spec.caller_start_s
     try:
-        x, rate = decode_wav(spec.path.read_bytes())
-        x16 = resample(x, rate, VAD_RATE)
-        if denoise_lib:
-            x16 = denoise(x16, denoise_lib)
-        out["duration_s"] = len(x16) / VAD_RATE
-        segments = []
-        for start, end, gate in asyncio.run(detect_speech(vad, x16)):
-            a = max(0, int((start - ASR_PAD_S) * VAD_RATE))
-            b = min(len(x16), int((end + ASR_PAD_S) * VAD_RATE))
-            text = transcribe(client, asr_url, asr_model, encode_wav(x16[a:b], VAD_RATE))
-            words = len(split_words(text, split_character=True))
-            segments.append({"start_s": start, "end_s": end, "gate_s": gate, "words": words, "text": text})
-        out["segments"] = segments
+        out["duration_s"], out["segments"] = replay_audio(spec.path, vad, client, asr_url, asr_model, denoise_lib)
+        if spec.baseline is not None:
+            _, out["baseline_segments"] = replay_audio(spec.baseline, vad, client, asr_url, asr_model, denoise_lib)
     except Exception as exc:
         out["error"] = f"{type(exc).__name__}: {exc}"
     return out
@@ -333,21 +356,19 @@ def replay_clip(
 
 def evaluate(clips: list[dict], grid: list[GateConfig]) -> list[dict]:
     ok = [c for c in clips if "error" not in c]
-    results = [
-        (
-            c["name"],
-            c["expect_interrupt"],
-            [Segment(s["start_s"], s["end_s"], s["words"], s.get("gate_s")) for s in c["segments"]],
-        )
-        for c in ok
-    ]
+
+    def segments(raw: list[dict]) -> list[Segment]:
+        return [Segment(s["start_s"], s["end_s"], s["words"], s.get("gate_s")) for s in raw]
+
+    results = [(c["name"], c["expect_interrupt"], segments(c["segments"])) for c in ok]
+    baselines = {c["name"]: segments(c["baseline_segments"]) for c in ok if "baseline_segments" in c}
     starts = {c["name"]: c["caller_start_s"] for c in ok if "caller_start_s" in c}
     minutes = sum(c["duration_s"] for c in ok if not c["expect_interrupt"]) / 60.0
     if minutes <= 0:
         print("warning: no distractor clips were replayed; false/min is not available", file=sys.stderr)
     rows = []
     for cfg in grid:
-        row = score(results, cfg, minutes, starts)
+        row = score(results, cfg, minutes, starts, baselines)
         rows.append({"min_duration_s": cfg.min_duration_s, "min_words": cfg.min_words, **row})
     return rows
 
@@ -357,11 +378,14 @@ def make_grid(durations: list[float], words: list[int]) -> list[GateConfig]:
 
 
 def format_table(rows: list[dict]) -> str:
-    lines = [f"{'min_duration_s':>14} {'min_words':>9} {'false/min':>10} {'false':>6} {'missed':>7} {'caught':>7}"]
+    lines = [
+        f"{'min_duration_s':>14} {'min_words':>9} {'false/min':>10} {'false':>6} "
+        f"{'missed':>7} {'caught':>7} {'masked':>7}"
+    ]
     lines.extend(
         f"{r['min_duration_s']:>14.2f} {r['min_words']:>9d} "
         f"{'n/a' if r['false_per_min'] is None else format(r['false_per_min'], '.2f'):>10} "
-        f"{r['false_interrupts']:>6d} {r['missed']:>7d} {r['caught']:>7d}"
+        f"{r['false_interrupts']:>6d} {r['missed']:>7d} {r['caught']:>7d} {r['masked']:>7d}"
         for r in rows
     )
     return "\n".join(lines)
@@ -377,6 +401,7 @@ class SynthClip:
     expect_interrupt: bool
     samples: np.ndarray
     caller_start_s: float | None = None
+    baseline: np.ndarray | None = None  # the same background without the caller
 
 
 def synth_set(
@@ -402,16 +427,18 @@ def synth_set(
         x = np.concatenate([speak(s, distractor_voice) for s in sentences])
         return lowpass(scale_to_rms(x, CALLER_RMS * tv_gain), VAD_RATE, TV_CUTOFF_HZ)
 
-    def frame(signal: np.ndarray) -> np.ndarray:
-        base = room_noise(len(signal) + 2 * pad, rng)
+    def frame(signal: np.ndarray, noise: np.ndarray | None = None) -> np.ndarray:
+        base = room_noise(len(signal) + 2 * pad, rng) if noise is None else noise.copy()
         base[pad : pad + len(signal)] += signal
         return base
 
     clips: list[SynthClip] = []
 
-    def add(name: str, label: str, expect: bool, build: Callable[[], np.ndarray], caller_start: float | None = None):
+    def add(name: str, label: str, expect: bool, build: Callable[[], Any], caller_start: float | None = None):
         try:
-            clips.append(SynthClip(name, label, expect, build(), caller_start))
+            built = build()
+            samples, baseline = built if isinstance(built, tuple) else (built, None)
+            clips.append(SynthClip(name, label, expect, samples, caller_start, baseline))
         except Exception as exc:
             print(f"skipping synthetic clip {name}: {type(exc).__name__}: {exc}", file=sys.stderr)
 
@@ -425,13 +452,17 @@ def synth_set(
         add(f"caller_{i}", "caller", True, lambda phrase=phrase: frame(caller(phrase)))
     lead = int(1.0 * VAD_RATE)  # the TV is already on when the caller cuts in
 
-    def over_tv(i: int, phrase: str) -> np.ndarray:
+    def over_tv(i: int, phrase: str) -> tuple[np.ndarray, np.ndarray]:
+        """The mix and a baseline with the identical background (same TV, same room noise) and no caller."""
         background = tv([TV_SENTENCES[i], TV_SENTENCES[i + 1]])
         voice = caller(phrase)
-        mix = np.zeros(max(len(background), lead + len(voice)), dtype=np.float32)
-        mix[: len(background)] += background
+        length = max(len(background), lead + len(voice))
+        only_tv = np.zeros(length, dtype=np.float32)
+        only_tv[: len(background)] += background
+        mix = only_tv.copy()
         mix[lead : lead + len(voice)] += voice
-        return frame(mix)
+        noise = room_noise(length + 2 * pad, rng)
+        return frame(mix, noise), frame(only_tv, noise)
 
     for i, phrase in enumerate(CALLER_PHRASES):
         add(
@@ -450,6 +481,9 @@ def write_synth_set(clips: list[SynthClip], out_dir: Path) -> Path:
     for clip in clips:
         (out_dir / f"{clip.name}.wav").write_bytes(encode_wav(clip.samples, VAD_RATE))
         entry: dict = {"path": f"{clip.name}.wav", "expect_interrupt": clip.expect_interrupt, "label": clip.label}
+        if clip.baseline is not None:
+            (out_dir / f"{clip.name}_baseline.wav").write_bytes(encode_wav(clip.baseline, VAD_RATE))
+            entry["baseline"] = f"{clip.name}_baseline.wav"
         if clip.caller_start_s is not None:
             entry["caller_start_s"] = clip.caller_start_s
         manifest.append(entry)

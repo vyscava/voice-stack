@@ -91,6 +91,7 @@ def score(
     cfg: GateConfig,
     minutes_of_distractor: float,
     caller_starts: dict[str, float] | None = None,
+    baselines: dict[str, list[Segment]] | None = None,
 ) -> dict:
     """Score one config over replayed clips.
 
@@ -98,18 +99,26 @@ def score(
     not interrupt gives at most one false interrupt (the first trigger stops the
     agent). A clip that must interrupt is caught when ``first_trigger`` finds one,
     else missed; ``caller_starts`` maps clip names to when the caller began
-    speaking over background speech. ``false_per_min`` is None without
-    distractor minutes.
+    speaking over background speech.
+
+    ``baselines`` maps such a clip to the segments of the same background without
+    the caller. The VAD merges background and caller into one segment, so a
+    trigger on the mix is meaningful only if the background alone does not
+    trigger under the same config; if it does, the clip is "masked", neither
+    caught nor missed. ``false_per_min`` is None without distractor minutes.
     """
     caller_starts = caller_starts or {}
-    false_interrupts = caught = missed = 0
+    baselines = baselines or {}
+    false_interrupts = caught = missed = masked = 0
     for name, expected, segments in results:
         trigger = first_trigger(segments, cfg, caller_starts.get(name) if expected else None)
         if expected:
-            if trigger:
-                caught += 1
-            else:
+            if not trigger:
                 missed += 1
+            elif name in baselines and first_trigger(baselines[name], cfg):
+                masked += 1
+            else:
+                caught += 1
         elif trigger:
             false_interrupts += 1
     per_min = false_interrupts / minutes_of_distractor if minutes_of_distractor > 0 else None
@@ -118,4 +127,5 @@ def score(
         "false_per_min": per_min,
         "missed": missed,
         "caught": caught,
+        "masked": masked,
     }

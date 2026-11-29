@@ -94,3 +94,27 @@ def test_score_without_distractor_minutes_reports_no_rate():
 def test_score_clip_with_no_segments_is_missed_when_expected():
     out = score([("c", True, [])], GateConfig(0.5, 0), 1.0)
     assert out["missed"] == 1
+
+
+def test_merged_tv_and_caller_segment_is_masked_when_the_baseline_also_triggers():
+    cfg = GateConfig(0.8, 2)
+    caller_start = 1.5
+    merged = [Segment(0.0, 4.0, words=9, gate_duration_s=4.5)]  # TV from 0 s, caller from 1.5 s, one segment
+    baseline = [Segment(0.0, 3.0, words=7, gate_duration_s=3.5)]
+    out = score([("c", True, merged)], cfg, 1.0, {"c": caller_start}, {"c": baseline})
+    assert (out["caught"], out["masked"], out["missed"]) == (0, 1, 0)
+
+
+def test_caller_clip_is_caught_when_the_baseline_stays_quiet():
+    cfg = GateConfig(0.8, 2)
+    merged = [Segment(0.0, 4.0, words=9, gate_duration_s=4.5)]
+    quiet_baseline = [Segment(0.0, 0.4, words=1, gate_duration_s=0.9)]
+    out = score([("c", True, merged)], cfg, 1.0, {"c": 1.5}, {"c": quiet_baseline})
+    assert (out["caught"], out["masked"]) == (1, 0)
+    without = score([("c", True, merged)], cfg, 1.0, {"c": 1.5})
+    assert without["caught"] == 1  # no baseline given: the old behaviour
+
+
+def test_a_missed_clip_is_not_masked():
+    out = score([("c", True, [])], GateConfig(0.8, 0), 1.0, {"c": 1.0}, {"c": [Segment(0, 3, 5)]})
+    assert (out["missed"], out["masked"]) == (1, 0)

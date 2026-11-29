@@ -276,3 +276,40 @@ def test_segment_words_use_the_livekit_tokenizer(tmp_path):
     assert "error" not in out
     assert out["segments"][0]["words"] == 4
     assert out["segments"][0]["gate_s"] >= out["segments"][0]["end_s"] - out["segments"][0]["start_s"]
+
+
+def test_resample_very_short_input_does_not_crash():
+    for n in (1, 2, 3):
+        out = rb.resample(np.full(n, 0.1, dtype=np.float32), 48000, 16000)
+        assert len(out) == int(round(n * 16000 / 48000))
+
+
+def test_synth_writes_a_matching_baseline_for_each_caller_over_tv_clip(tmp_path):
+    clips = {c.name: c for c in rb.synth_set(_fake_speak, "caller", "other", seed=3)}
+    mix, base = clips["caller_over_tv_0"], clips["caller_over_tv_0"].baseline
+    assert base is not None and len(base) == len(mix.samples)
+    assert clips["caller_0"].baseline is None
+    # identical except for the caller: the difference is silent before the caller starts
+    start = int(mix.caller_start_s * rb.VAD_RATE)
+    assert np.array_equal(mix.samples[:start], base[:start])
+    assert not np.array_equal(mix.samples, base)
+    path = rb.write_synth_set(list(clips.values()), tmp_path)
+    specs = {c.name: c for c in rb.parse_manifest(path.read_text(), tmp_path)}
+    assert specs["caller_over_tv_0"].baseline == tmp_path / "caller_over_tv_0_baseline.wav"
+    assert specs["caller_over_tv_0"].baseline.exists()
+    assert "caller_over_tv_0_baseline" not in specs  # replayed through the mix, never scored alone
+
+
+def test_evaluate_marks_a_clip_masked_when_the_baseline_triggers():
+    seg = {"start_s": 0.0, "end_s": 4.0, "gate_s": 4.5, "words": 9, "text": ""}
+    clip = {
+        "name": "c",
+        "expect_interrupt": True,
+        "duration_s": 5.0,
+        "caller_start_s": 1.5,
+        "segments": [seg],
+        "baseline_segments": [seg],
+    }
+    rows = rb.evaluate([clip], rb.make_grid([0.8], [2]))
+    assert (rows[0]["caught"], rows[0]["masked"]) == (0, 1)
+    assert "masked" in rb.format_table(rows)
