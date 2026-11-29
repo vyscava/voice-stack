@@ -12,8 +12,11 @@ and only until the render finishes).
 from __future__ import annotations
 
 import asyncio
+import difflib
 import logging
+import re
 import threading
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -21,7 +24,7 @@ from livekit import rtc
 
 from core.settings import Settings
 from voice_agent import metrics
-from voice_agent.audio_brain import SAMPLE_RATE, AudioError, AudioTurn, Pcm, build_audio_turn
+from voice_agent.audio_brain import SAMPLE_RATE, AudioError, AudioTurn, Pcm, Transcript, build_audio_turn
 from voice_agent.audio_queue import FrameBuilder
 from voice_agent.fillers import parse_phrases
 
@@ -32,8 +35,13 @@ RENDER_SYSTEM = (
     "Add nothing and answer nothing."
 )
 RENDER_TIMEOUT_S = 20.0
+RENDER_CONCURRENCY = 3
 RETRY_S = 60.0
+MAX_BACKOFF_S = 600.0
 MAX_PASSES = 5
+RETRIGGER_S = 300.0  # a call finding a line missing starts another render at most this often
+MIN_MATCH = 0.85  # transcript vs line, after normalizing
+MAX_CLIP_S = 15.0
 
 
 def clip_lines(settings: Settings) -> list[str]:
@@ -51,6 +59,7 @@ class ClipCache:
     """PCM16 24 kHz clips by (model, voice, text): a changed voice never plays an old clip."""
 
     def __init__(self) -> None:
+        # Plain dict shared by the render thread and every call's loop: single get/put are atomic under the GIL.
         self._clips: dict[tuple[str, str, str], bytes] = {}
 
     def get(self, model: str, voice: str, text: str) -> bytes | None:
@@ -75,56 +84,141 @@ async def frames_of(pcm: bytes) -> AsyncIterator[rtc.AudioFrame]:
         yield frame
 
 
+def _normal(text: str) -> str:
+    return re.sub(r"\W+", "", text.lower())
+
+
+def duration_bounds(text: str) -> tuple[float, float]:
+    """Plausible seconds of speech for ``text``: about 6 to 25 characters a second (2 s floor on the upper
+    bound for very short lines, which carry lead-in silence), never over 15 s."""
+    return len(text) / 25, min(max(len(text) / 6, 2.0), MAX_CLIP_S)
+
+
 async def render_clip(turn: AudioTurn, text: str, *, timeout_s: float = RENDER_TIMEOUT_S) -> bytes:
+    """The audio model saying ``text``, or an AudioError (the clip is then not used).
+
+    A model may answer a greeting that is a question instead of repeating it, so the transcript
+    must match the line and the audio must last about as long as the line takes to say.
+    """
     messages = [
         {"role": "system", "content": RENDER_SYSTEM},
         {"role": "user", "content": f"Repeat exactly: {text}"},
     ]
 
-    async def collect() -> bytes:
-        return b"".join([e.data async for e in turn.stream(messages) if isinstance(e, Pcm)])
+    async def collect() -> tuple[bytes, str]:
+        pcm, spoken = [], []
+        async for event in turn.stream(messages):
+            if isinstance(event, Pcm):
+                pcm.append(event.data)
+            elif isinstance(event, Transcript):
+                spoken.append(event.text)
+        return b"".join(pcm), "".join(spoken)
 
     try:
-        pcm = await asyncio.wait_for(collect(), timeout=timeout_s)
+        pcm, spoken = await asyncio.wait_for(collect(), timeout=timeout_s)
     except (asyncio.TimeoutError, TimeoutError):
         raise AudioError(f"clip render timed out after {timeout_s}s") from None
     if not pcm:
         raise AudioError("clip render produced no audio")
+    seconds = len(pcm) / 2 / SAMPLE_RATE
+    low, high = duration_bounds(text)
+    if not low <= seconds <= high:
+        _reject(text, spoken, f"{seconds:.1f}s is outside {low:.1f}-{high:.1f}s")
+    if spoken.strip():
+        ratio = difflib.SequenceMatcher(None, _normal(text), _normal(spoken)).ratio()
+        if ratio < MIN_MATCH:
+            _reject(text, spoken, f"transcript matches only {ratio:.2f}")
     return pcm
 
 
-async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) -> int:
-    """Render each line that has no clip yet. Returns how many are still missing."""
+def _reject(text: str, spoken: str, why: str) -> None:
+    logger.warning(f"audio clip rejected ({why}): wanted {text!r}, the model said {spoken!r}")
+    raise AudioError(f"clip render did not repeat the line: {why}")
+
+
+async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) -> tuple[int, bool]:
+    """Render the lines that have no clip, up to RENDER_CONCURRENCY at a time, the greeting first.
+
+    The first failure stops the pass (lines not started are left, in-flight ones finish): a failing
+    service is not hit with the rest. Returns (lines still missing, whether a failure was permanent).
+    """
     model, voice = settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE
-    missing = 0
-    for line in clip_lines(settings):
-        if cache.get(model, voice, line) is not None:
-            continue
-        try:
-            cache.put(model, voice, line, await render_clip(turn, line))
-        except AudioError as exc:  # the line is spoken by the TTS until a later pass succeeds
-            logger.warning(f"audio clip not rendered: {exc}")
-            missing += 1
-    return missing
+    lines = [line for line in clip_lines(settings) if cache.get(model, voice, line) is None]
+    slots = asyncio.Semaphore(RENDER_CONCURRENCY)  # taken in creation order: the greeting is first
+    stop = asyncio.Event()
+    permanent = False
+
+    async def one(line: str) -> bool:
+        nonlocal permanent
+        async with slots:
+            if stop.is_set():
+                return False
+            try:
+                cache.put(model, voice, line, await render_clip(turn, line))
+                return True
+            except AudioError as exc:
+                logger.warning(f"audio clip not rendered: {exc}")
+                permanent = permanent or exc.permanent
+                stop.set()
+                return False
+
+    done = await asyncio.gather(*(one(line) for line in lines))
+    return done.count(False), permanent
 
 
-def start_clip_render(settings: Settings) -> threading.Thread:
-    """Render the call's fixed lines in the background, on a thread with its own loop."""
+_state_lock = threading.Lock()
+_thread: threading.Thread | None = None
+_gave_up: set[tuple[str, str]] = set()  # (model, voice) the service refused with a client error
+_last_start = 0.0
 
+
+def _render_thread(settings: Settings) -> None:
     async def main() -> None:
         turn = build_audio_turn(settings)
+        key = (settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE)
+        missing = 0
         try:
-            for _ in range(MAX_PASSES):
-                if await render_missing(settings, shared_clips(), turn) == 0:
+            for attempt in range(MAX_PASSES):
+                missing, permanent = await render_missing(settings, shared_clips(), turn)
+                if missing == 0:
                     logger.info("audio clips rendered")
                     return
-                await asyncio.sleep(RETRY_S)
+                if permanent:  # a bad voice or model: retrying cannot help
+                    _gave_up.add(key)
+                    break
+                await asyncio.sleep(min(RETRY_S * 2**attempt, MAX_BACKOFF_S))
+            logger.error(f"audio clips: giving up with {missing} lines not rendered; the TTS speaks them")
         finally:
             await turn.aclose()
 
-    thread = threading.Thread(target=lambda: asyncio.run(main()), name="voice-agent-clips", daemon=True)
-    thread.start()
-    return thread
+    asyncio.run(main())
+
+
+def start_clip_render(settings: Settings, *, min_interval_s: float = 0.0) -> threading.Thread | None:
+    """Render the call's fixed lines in the background, on a thread with its own loop.
+
+    One render at a time. ``min_interval_s`` spaces re-triggers (a call that finds a line still
+    missing); a render that gave up on a client error is not started again.
+    """
+    global _thread, _last_start
+    with _state_lock:
+        if _thread is not None and _thread.is_alive():
+            return None
+        if (settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE) in _gave_up:
+            return None
+        if time.monotonic() - _last_start < min_interval_s:
+            return None
+        _last_start = time.monotonic()
+        _thread = threading.Thread(target=_render_thread, args=(settings,), name="voice-agent-clips", daemon=True)
+        _thread.start()
+        return _thread
+
+
+def ensure_clips(settings: Settings, cache: ClipCache) -> None:
+    """Called at the start of an audio-mode call: re-trigger the render if a line is still missing."""
+    model, voice = settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE
+    if any(cache.get(model, voice, line) is None for line in clip_lines(settings)):
+        start_clip_render(settings, min_interval_s=RETRIGGER_S)
 
 
 async def say_greeting(session: Any, settings: Settings, *, clips: ClipCache | None) -> None:

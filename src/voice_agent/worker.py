@@ -28,10 +28,10 @@ from livekit.plugins import openai, silero
 from core.settings import Settings, get_settings
 from voice_agent import metrics
 from voice_agent.audio_brain import check_audio_settings, check_openrouter_url, inner_settings
-from voice_agent.audio_clips import say_greeting, shared_clips
+from voice_agent.audio_clips import ensure_clips, say_greeting, shared_clips
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
-from voice_agent.denoise import DeepFilter, DenoisedAudioInput, build_filter_off_loop, noise_filter_mode
+from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode, start_filter_build
 from voice_agent.fallback_stt import FallbackBatchSTT
 from voice_agent.fillers import Filler, FillerPicker, parse_phrases
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
@@ -380,6 +380,7 @@ async def entrypoint(ctx: JobContext) -> None:
         )
     agent: VoiceAgent
     if audio_mode:
+        ensure_clips(settings, shared_clips())  # a line still missing: render again, in the background
         from voice_agent.audio_agent import build_audio_agent  # imports this module
 
         agent, close_audio = build_audio_agent(settings, brain=brain, call_id=call_id, ticker=ticker)
@@ -429,19 +430,18 @@ async def entrypoint(ctx: JobContext) -> None:
             return make_deepfilter(settings)
 
         # Built off the loop: loading takes a few hundred ms, which stalled the agent on the first frame.
-        prebuilt = await build_filter_off_loop(make_filter)
+        filter_task = start_filter_build(make_filter, ctx.add_shutdown_callback)  # overlaps session.start
         # The filter runs at 48 kHz only, so the room input is asked for 48 kHz mono.
         await session.start(
             room=ctx.room,
             agent=agent,
             room_options=room_io.RoomOptions(audio_input=room_io.AudioInputOptions(sample_rate=DENOISE_RATE)),
         )
+        prebuilt = await filter_task
         source = session.input.audio
         if source is None:  # never cost a call: go on without the filter
             logger.warning("noise filter off: the session has no audio input")
             metrics.NOISE_FILTER_FAILURES.labels(reason="no_input").inc()
-            if prebuilt is not None:
-                prebuilt.close()
         else:
             denoised = DenoisedAudioInput(source, make_filter, prebuilt=prebuilt)
             session.input.audio = denoised

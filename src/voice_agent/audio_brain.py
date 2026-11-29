@@ -53,6 +53,15 @@ ASK_TOOL: dict[str, Any] = {
 class AudioError(RuntimeError):
     """The audio request failed. The message never contains the API key."""
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # the HTTP status, when the server answered with an error
+
+    @property
+    def permanent(self) -> bool:
+        """A client error that retrying cannot fix (a bad key, voice or model), not a timeout or rate limit."""
+        return self.status is not None and 400 <= self.status < 500 and self.status not in (408, 429)
+
 
 @dataclass(frozen=True)
 class Transcript:
@@ -125,7 +134,10 @@ class AudioTurn:
             async with self._client.stream("POST", self._url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
                     detail = (await response.aread()).decode("utf-8", "replace")
-                    raise AudioError(self.scrub(f"audio request failed: HTTP {response.status_code}: {detail}"))
+                    raise AudioError(
+                        self.scrub(f"audio request failed: HTTP {response.status_code}: {detail}"),
+                        status=response.status_code,
+                    )
                 async for _, data in iter_sse(sse_lines(response.aiter_text())):
                     if data.strip() == "[DONE]":
                         break

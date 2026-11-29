@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -17,7 +18,7 @@ from tests.unit.voice_agent.audio_fakes import FakeAudio, audio_turn
 from tests.unit.voice_agent.test_audio_agent import Inner, make, run, text_stream
 from tests.unit.voice_agent.test_brains import FakeStreamingCall, _client
 from tests.unit.voice_agent.test_denoise import HOP, SAMPLE_RATE, Halve, Source, drain, frame
-from voice_agent import audio_agent, metrics, worker
+from voice_agent import audio_agent, audio_clips, metrics, worker
 from voice_agent.audio_brain import AudioError, Pcm
 from voice_agent.audio_clips import ClipCache, clip_lines, frames_of, render_clip, render_missing, say_greeting
 from voice_agent.brains import OpenAICompatBrain, Turn, build_brain
@@ -67,6 +68,35 @@ def test_the_cache_is_keyed_by_model_voice_and_text():
     assert cache.get("other/model", "alloy", "Hello.") is None
 
 
+def speech(text: str, seconds: float | None = None) -> bytes:
+    """PCM that lasts as long as ``text`` takes to say (12 characters a second) unless told otherwise."""
+    return b"\x03\x00" * int(24000 * (seconds if seconds is not None else len(text) / 12))
+
+
+class LineAudio:
+    """An audio model for clip renders: ``answers`` maps a line to (transcript, seconds) or an error."""
+
+    def __init__(self, answers=None, default=None):
+        self.answers, self.default, self.requests = answers or {}, default, []
+        self.closed = False
+
+    async def stream(self, messages, tools=None):
+        from voice_agent.audio_brain import Transcript
+
+        line = messages[-1]["content"].removeprefix("Repeat exactly: ")
+        self.requests.append(line)
+        answer = self.answers.get(line, self.default)
+        if isinstance(answer, Exception):
+            raise answer
+        spoken, seconds = answer if answer is not None else (line, None)
+        if spoken is not None:
+            yield Transcript(spoken)
+        yield Pcm(speech(line, seconds))
+
+    async def aclose(self):
+        self.closed = True
+
+
 @pytest.mark.asyncio
 async def test_a_clip_is_requested_as_repeat_exactly_with_the_configured_voice_and_returns_its_pcm():
     seen = {}
@@ -74,13 +104,16 @@ async def test_a_clip_is_requested_as_repeat_exactly_with_the_configured_voice_a
     def handler(request):
         import httpx
 
-        seen["body"] = json.loads(request.content)
         from tests.unit.voice_agent.audio_fakes import b64, delta, sse
 
-        return httpx.Response(200, content=sse(delta(audio={"data": b64(PCM), "transcript": "x"})))
+        seen["body"] = json.loads(request.content)
+        line = "Hmm, let me think."
+        return httpx.Response(
+            200, content=sse(delta(audio={"data": b64(speech(line)), "transcript": "Hmm, let me think."}))
+        )
 
     pcm = await render_clip(audio_turn(handler), "Hmm, let me think.")
-    assert pcm == PCM
+    assert pcm == speech("Hmm, let me think.")
     assert seen["body"]["messages"][-1] == {"role": "user", "content": "Repeat exactly: Hmm, let me think."}
     assert "tools" not in seen["body"]
 
@@ -94,16 +127,143 @@ async def test_an_empty_or_failed_render_is_an_audio_error_and_never_cached():
 
 
 @pytest.mark.asyncio
-async def test_render_missing_renders_what_is_absent_and_reports_failures():
-    s = settings(AGENT_MSG_APOLOGY_PT="", AGENT_MSG_PROGRESS="Still checking.", AGENT_MSG_PROGRESS_PT="")
+async def test_a_model_that_answers_the_greeting_instead_of_repeating_it_is_not_cached(caplog):
+    caplog.set_level(logging.WARNING, logger="voice_agent")
+    s = settings(AGENT_MSG_FILLER="Hmm.", AGENT_MSG_FILLER_PT="", AGENT_MSG_PROGRESS="", AGENT_MSG_PROGRESS_PT="")
+    s = s.model_copy(update={"AGENT_GREETING": "Hi, how can I help you today?", "AGENT_MSG_APOLOGY_PT": ""})
+    answer = ("Hello! I can help with the house, your calendar and tasks. What do you need?", 4.0)
+    audio = LineAudio({"Hi, how can I help you today?": answer})
+    cache = ClipCache()
+    missing, permanent = await render_missing(s, cache, audio)
+    assert cache.get(MODEL, VOICE, "Hi, how can I help you today?") is None  # an answer, not the greeting
+    assert missing >= 1 and not permanent  # counts as missing: retried
+    assert "wanted 'Hi, how can I help you today?'" in caplog.text and "I can help with the house" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_verbatim_transcript_passes_whatever_its_case_and_punctuation():
+    line = "Hi, I'm listening."
+    pcm = await render_clip(LineAudio({line: ("hi im listening", None)}), line)
+    assert pcm == speech(line)
+
+
+@pytest.mark.asyncio
+async def test_without_a_transcript_only_the_duration_is_checked_and_a_long_clip_is_rejected():
+    line = "Still checking."
+    assert await render_clip(LineAudio({line: (None, None)}), line) == speech(line)
+    with pytest.raises(AudioError, match="outside"):
+        await render_clip(LineAudio({line: (line, 20.0)}), line)  # a right transcript, far too long
+    with pytest.raises(AudioError, match="outside"):
+        await render_clip(LineAudio({line: (None, 0.05)}), line)  # too short to be the line
+
+
+def test_duration_bounds_scale_with_the_line_and_cap_at_15_seconds():
+    low, high = audio_clips.duration_bounds("x" * 60)
+    assert (low, high) == (pytest.approx(2.4), pytest.approx(10.0))
+    assert audio_clips.duration_bounds("x" * 100)[1] == 15.0
+    assert audio_clips.duration_bounds("x" * 1000)[1] == 15.0
+    assert audio_clips.duration_bounds("Hi")[1] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_render_missing_renders_what_is_absent_three_at_a_time_greeting_first():
+    s = settings()
     lines = clip_lines(s)
     cache = ClipCache()
-    cache.put(MODEL, VOICE, lines[0], PCM)  # already there: not rendered again
-    scripts = [[Pcm(PCM)]] * (len(lines) - 2) + [[AudioError("boom")]]
-    audio = FakeAudio(*scripts)
-    assert await render_missing(s, cache, audio) == 1
-    assert len(audio.requests) == len(lines) - 1
-    assert [cache.get(MODEL, VOICE, line) is not None for line in lines] == [True] * (len(lines) - 1) + [False]
+    cache.put(MODEL, VOICE, lines[1], PCM)  # already there: not rendered again
+    audio = LineAudio()
+    assert await render_missing(s, cache, audio) == (0, False)
+    assert audio.requests[0] == lines[0] and lines[1] not in audio.requests
+    assert all(cache.get(MODEL, VOICE, line) is not None for line in lines)
+
+
+@pytest.mark.asyncio
+async def test_the_first_failed_line_stops_the_pass():
+    s = settings()
+    lines = clip_lines(s)
+    audio = LineAudio({lines[0]: AudioError("HTTP 500", status=500)})
+    cache = ClipCache()
+    missing, permanent = await render_missing(s, cache, audio)
+    assert not permanent
+    assert len(audio.requests) <= audio_clips.RENDER_CONCURRENCY  # the rest were never started
+    assert missing == len(lines) - (len(audio.requests) - 1)
+
+
+@pytest.mark.asyncio
+async def test_concurrency_never_exceeds_three():
+    live = {"now": 0, "max": 0}
+
+    class Slow(LineAudio):
+        async def stream(self, messages, tools=None):
+            live["now"] += 1
+            live["max"] = max(live["max"], live["now"])
+            await asyncio.sleep(0.02)
+            try:
+                async for event in super().stream(messages, tools):
+                    yield event
+            finally:
+                live["now"] -= 1
+
+    assert await render_missing(settings(), ClipCache(), Slow()) == (0, False)
+    assert live["max"] == 3
+
+
+def test_a_client_error_is_permanent_but_rate_limits_timeouts_and_server_errors_are_not():
+    assert AudioError("x", status=401).permanent and AudioError("x", status=400).permanent
+    assert not any(AudioError("x", status=c).permanent for c in (408, 429, 500, 503))
+    assert not AudioError("no status").permanent
+
+
+@pytest.mark.asyncio
+async def test_a_4xx_makes_the_render_give_up_without_retrying(monkeypatch, caplog):
+    caplog.set_level(logging.ERROR, logger="voice_agent")
+    audio = LineAudio(default=AudioError("HTTP 400: bad voice", status=400))
+    monkeypatch.setattr(audio_clips, "build_audio_turn", lambda s: audio)
+    monkeypatch.setattr(audio_clips, "RETRY_S", 0.01)
+    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    s = settings()
+    await asyncio.to_thread(audio_clips._render_thread, s)
+    assert len(audio.requests) <= audio_clips.RENDER_CONCURRENCY  # one pass, no second
+    assert (s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE) in audio_clips._gave_up
+    assert "giving up with" in caplog.text and "not rendered" in caplog.text and audio.closed
+
+
+@pytest.mark.asyncio
+async def test_a_transient_failure_is_retried_with_backoff_then_given_up_with_the_missing_count(monkeypatch, caplog):
+    caplog.set_level(logging.ERROR, logger="voice_agent")
+    audio = LineAudio(default=AudioError("HTTP 503", status=503))
+    monkeypatch.setattr(audio_clips, "build_audio_turn", lambda s: audio)
+    monkeypatch.setattr(audio_clips, "RETRY_S", 0.01)
+    monkeypatch.setattr(audio_clips, "MAX_PASSES", 3)
+    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    s = settings()
+    await asyncio.to_thread(audio_clips._render_thread, s)
+    assert len(audio.requests) >= 3  # a pass each time
+    assert f"giving up with {len(clip_lines(s))} lines not rendered" in caplog.text
+    assert not audio_clips._gave_up  # transient: a later call may try again
+
+
+def test_a_call_finding_a_line_missing_retriggers_the_render_but_not_in_a_storm(monkeypatch):
+    started = []
+    monkeypatch.setattr(audio_clips, "_render_thread", lambda s: started.append(s))
+    monkeypatch.setattr(audio_clips, "_thread", None)
+    monkeypatch.setattr(audio_clips, "_last_start", 0.0)
+    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    s = settings()
+    full = ClipCache()
+    for line in clip_lines(s):
+        full.put(MODEL, VOICE, line, PCM)
+    audio_clips.ensure_clips(s, full)
+    assert started == []  # nothing missing
+    audio_clips.ensure_clips(s, ClipCache())
+    audio_clips._thread.join()
+    assert len(started) == 1
+    audio_clips.ensure_clips(s, ClipCache())
+    assert len(started) == 1  # inside the re-trigger interval
+    monkeypatch.setattr(audio_clips, "_last_start", 0.0)
+    audio_clips._gave_up.add((MODEL, VOICE))
+    audio_clips.ensure_clips(s, ClipCache())
+    assert len(started) == 1  # refused with a client error: never again
 
 
 @pytest.mark.asyncio
@@ -362,3 +522,50 @@ def test_without_a_prebuilt_filter_the_lazy_path_still_builds_on_the_first_frame
     inp = DenoisedAudioInput(Source([frame(samples)]), lambda: halve, prebuilt=None)
     drain(inp, 1)
     assert halve.hops == 2
+
+
+@pytest.mark.asyncio
+async def test_a_built_filter_is_closed_even_if_the_session_never_starts():
+    """session.start failed or was cancelled: nobody installs the filter, the shutdown callback closes it."""
+    from voice_agent.denoise import start_filter_build
+
+    callbacks = []
+    halve = Halve()
+    task = start_filter_build(lambda: halve, callbacks.append)
+    assert len(callbacks) == 1  # registered before the build can finish or anything can fail
+    # the call ends without anyone awaiting the task
+    await callbacks[0]()
+    assert task.done() and halve.closed
+    await callbacks[0]()  # shutdown callbacks may run twice: close is idempotent
+
+
+@pytest.mark.asyncio
+async def test_a_filter_that_could_not_be_built_leaves_nothing_to_close():
+    from voice_agent.denoise import start_filter_build
+
+    def broken():
+        raise OSError("no library")
+
+    callbacks = []
+    start_filter_build(broken, callbacks.append)
+    await callbacks[0]()  # does not raise
+
+
+@pytest.mark.asyncio
+async def test_the_filter_build_overlaps_the_session_start():
+    from voice_agent.denoise import start_filter_build
+
+    events = []
+
+    def slow_build():
+        import time
+
+        time.sleep(0.05)
+        events.append("built")
+        return Halve()
+
+    task = start_filter_build(slow_build, lambda cb: None)
+    events.append("session.start running")  # the loop is free while the filter builds
+    await asyncio.sleep(0)
+    assert events == ["session.start running"]
+    assert isinstance(await task, Halve) and events[-1] == "built"

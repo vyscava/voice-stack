@@ -233,6 +233,29 @@ async def build_filter_off_loop(make_filter: Callable[[], Any]) -> Any:
         return None
 
 
+def start_filter_build(
+    make_filter: Callable[[], Any], add_shutdown_callback: Callable[[Any], Any]
+) -> asyncio.Future[Any]:
+    """Build the filter in the background and make sure it is closed with the call.
+
+    The close is registered now, before anything can fail: a session that fails to start or is
+    cancelled would otherwise leave a built filter nobody owns. ``close`` is idempotent, so the
+    input wrapper closing it too is harmless.
+    """
+    task = asyncio.ensure_future(build_filter_off_loop(make_filter))
+
+    async def _close() -> None:
+        try:
+            built = await task
+        except asyncio.CancelledError:
+            return
+        if built is not None:
+            built.close()
+
+    add_shutdown_callback(_close)
+    return task
+
+
 def noise_filter_mode(raw: str) -> str:
     mode = raw.strip().lower()
     if mode not in ("off", "deepfilter"):
