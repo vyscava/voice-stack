@@ -83,7 +83,9 @@ class FallbackBatchSTT(stt.STT[Any]):
                 self._skip_primary_until = self._clock() + self.cooldown_s
                 reason = "timeout" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else "error"
                 metrics.STT_PRIMARY_FALLBACKS.labels(reason=reason).inc()
-                logger.warning(
+                status = getattr(exc, "status_code", None)
+                log = logger.error if status in (401, 403, 404) else logger.warning  # misconfigured, not a blip
+                log(
                     f"primary ASR failed ({reason}: {exc!r}); this turn and the next {self.cooldown_s:.0f} s "
                     "use the fallback ASR"
                 )

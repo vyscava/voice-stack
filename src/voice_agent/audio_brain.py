@@ -53,6 +53,19 @@ ASK_TOOL: dict[str, Any] = {
 class AudioError(RuntimeError):
     """The audio request failed. The message never contains the API key."""
 
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # the HTTP status, when the server answered with an error
+
+    @property
+    def permanent(self) -> bool:
+        """A client error that retrying cannot fix (a bad key, voice or model), not a timeout or rate limit."""
+        return self.status is not None and 400 <= self.status < 500 and self.status not in (408, 429)
+
+
+class ClipRejected(AudioError):
+    """A rendered clip was not the line (the model answered it, or the length is off): not a service failure."""
+
 
 @dataclass(frozen=True)
 class Transcript:
@@ -125,7 +138,10 @@ class AudioTurn:
             async with self._client.stream("POST", self._url, json=body, headers=headers) as response:
                 if response.status_code >= 400:
                     detail = (await response.aread()).decode("utf-8", "replace")
-                    raise AudioError(self.scrub(f"audio request failed: HTTP {response.status_code}: {detail}"))
+                    raise AudioError(
+                        self.scrub(f"audio request failed: HTTP {response.status_code}: {detail}"),
+                        status=response.status_code,
+                    )
                 async for _, data in iter_sse(sse_lines(response.aiter_text())):
                     if data.strip() == "[DONE]":
                         break
@@ -181,14 +197,18 @@ def inner_settings(settings: Settings) -> Settings:
     return settings.model_copy(update={"AGENT_BRAIN": settings.AGENT_BRAIN_INNER.strip().lower()})
 
 
+def check_openrouter_url(settings: Settings) -> None:
+    """The bearer key is sent to AGENT_OPENROUTER_BASE_URL: never in clear text over a network."""
+    url = urlsplit(settings.AGENT_OPENROUTER_BASE_URL.strip())
+    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in LOOPBACK_HOSTS):
+        raise ValueError("AGENT_OPENROUTER_BASE_URL must be https (http only for a loopback host)")
+
+
 def check_audio_settings(settings: Settings) -> None:
     """Fail at worker start, not on the first call: a key is needed and the inner brain must be a real one."""
     if not settings.AGENT_OPENROUTER_API_KEY.get_secret_value().strip():
         raise ValueError("AGENT_BRAIN=audio needs AGENT_OPENROUTER_API_KEY")
-    url = urlsplit(settings.AGENT_OPENROUTER_BASE_URL.strip())
-    if url.scheme != "https" and not (url.scheme == "http" and url.hostname in LOOPBACK_HOSTS):
-        # The bearer key is sent there: never in clear text over a network.
-        raise ValueError("AGENT_OPENROUTER_BASE_URL must be https (http only for a loopback host)")
+    check_openrouter_url(settings)
     inner = settings.AGENT_BRAIN_INNER.strip().lower()
     if inner not in INNER_BRAINS:
         raise ValueError(f"unknown AGENT_BRAIN_INNER {settings.AGENT_BRAIN_INNER!r}: expected 'openai' or 'nats'")

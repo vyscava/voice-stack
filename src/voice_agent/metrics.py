@@ -75,6 +75,13 @@ AUDIO_TURNS = Counter(
 )
 for _outcome in ("audio", "tool", "fallback", "error"):
     AUDIO_TURNS.labels(outcome=_outcome)
+AUDIO_CLIPS = Counter(
+    "voice_agent_audio_clips_total",
+    "Fixed lines of an audio-mode call, by how they were spoken: cached (audio model voice) or tts (no clip yet).",
+    ["source"],
+)
+for _source in ("cached", "tts"):
+    AUDIO_CLIPS.labels(source=_source)
 TOOL_TURNS = Counter(
     "voice_agent_tool_turns_total",
     "Turns where the brain ran a tool, by whether it spoke before the first tool (preamble yes/no).",

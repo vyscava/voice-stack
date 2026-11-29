@@ -13,6 +13,7 @@ raw audio passes through.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import logging
 import time
@@ -112,6 +113,10 @@ class DeepFilter:
         if d.activate:
             d.activate(self._handle)
 
+    @property
+    def closed(self) -> bool:
+        return not self._handle
+
     def process(self, hop: np.ndarray) -> np.ndarray:
         if not self._handle:
             raise RuntimeError("the noise filter is closed")
@@ -159,15 +164,19 @@ class HopBuffer:
 class DenoisedAudioInput(io.AudioInput):
     """Wraps the session's audio input and filters every 48 kHz mono frame.
 
-    ``make_filter`` is called once, on the first frame, so a library that
-    cannot load fails inside the call (pass-through), not at session start.
+    ``prebuilt`` is a filter created off the event loop at session start (building one
+    takes a few hundred ms, which would block the loop on the first frame). Without it
+    ``make_filter`` is called once, on the first frame, so a library that cannot load
+    fails inside the call (pass-through), not at session start.
     """
 
-    def __init__(self, source: io.AudioInput, make_filter: Callable[[], Any]) -> None:
+    def __init__(self, source: io.AudioInput, make_filter: Callable[[], Any], *, prebuilt: Any = None) -> None:
         super().__init__(label="denoised", source=source)
         self._make_filter = make_filter
         self._buffer: HopBuffer | None = None
-        self._filter: Any = None
+        self._filter: Any = prebuilt
+        if prebuilt is not None:
+            self._buffer = HopBuffer(prebuilt.process)
         self._failed = False
 
     async def __anext__(self) -> rtc.AudioFrame:
@@ -186,6 +195,10 @@ class DenoisedAudioInput(io.AudioInput):
                 self._fail("load")
                 return frame
             self._buffer = HopBuffer(self._filter.process)
+        if getattr(self._filter, "closed", False):
+            # Shutdown closed the filter while frames are still being pulled: pass them through quietly.
+            self.close()
+            return frame
         try:
             started = time.perf_counter()
             samples = np.frombuffer(frame.data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -217,6 +230,38 @@ class DenoisedAudioInput(io.AudioInput):
             except Exception:
                 pass
             self._filter = None
+
+
+async def build_filter_off_loop(make_filter: Callable[[], Any]) -> Any:
+    """A filter built on a worker thread, or None when it cannot be (the lazy path then reports it)."""
+    try:
+        return await asyncio.to_thread(make_filter)
+    except Exception:
+        logger.warning("noise filter not preloaded; it will be tried on the first frame", exc_info=True)
+        return None
+
+
+def start_filter_build(
+    make_filter: Callable[[], Any], add_shutdown_callback: Callable[[Any], Any]
+) -> asyncio.Future[Any]:
+    """Build the filter in the background and make sure it is closed with the call.
+
+    The close is registered now, before anything can fail: a session that fails to start or is
+    cancelled would otherwise leave a built filter nobody owns. ``close`` is idempotent, so the
+    input wrapper closing it too is harmless.
+    """
+    task = asyncio.ensure_future(build_filter_off_loop(make_filter))
+
+    async def _close() -> None:
+        try:
+            built = await task
+        except asyncio.CancelledError:
+            return
+        if built is not None:
+            built.close()
+
+    add_shutdown_callback(_close)
+    return task
 
 
 def noise_filter_mode(raw: str) -> str:

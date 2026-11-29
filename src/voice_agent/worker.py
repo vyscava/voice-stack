@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator
@@ -26,10 +27,11 @@ from livekit.plugins import openai, silero
 
 from core.settings import Settings, get_settings
 from voice_agent import metrics
-from voice_agent.audio_brain import check_audio_settings, inner_settings
+from voice_agent.audio_brain import check_audio_settings, check_openrouter_url, inner_settings
+from voice_agent.audio_clips import ensure_clips, say_greeting, shared_clips
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
-from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode
+from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode, start_filter_build
 from voice_agent.fallback_stt import FallbackBatchSTT
 from voice_agent.fillers import Filler, FillerPicker, parse_phrases
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
@@ -37,6 +39,7 @@ from voice_agent.policy import guarded, preemptive_generation_allowed, voice_for
 from voice_agent.stream_audio import stream_url
 from voice_agent.stream_stt import AsrStreamSTT
 from voice_agent.ticks import BackgroundTicker, NullTicker, Ticker
+from voice_agent.turn_log import BargeInLog, log_cascade_turn
 
 # Never contacted: llm_node is overridden. Port 9 is discard.
 _PLACEHOLDER_LLM_URL = "http://127.0.0.1:9/v1"
@@ -97,6 +100,81 @@ def _openai_stt(base_url: str) -> openai.STT:
     return openai.STT(base_url=base_url.rstrip("/") + "/v1", api_key="unused", model="whisper-1", detect_language=True)
 
 
+def speech_provider(raw: str, name: str) -> str:
+    value = raw.strip().lower()
+    if value not in ("local", "openrouter"):
+        raise ValueError(f"unknown {name} {raw!r}: expected 'local' or 'openrouter'")
+    return value
+
+
+# Local (Kokoro-style) voice names: "af_heart", "bf_isabella", "pf_dora". A hosted model
+# offers its own voices, so one of these with hosted TTS would fail every utterance.
+_LOCAL_VOICE = re.compile(r"^[a-z]{2}_[a-z]+$")
+
+
+def check_hosted_speech(settings: Settings) -> None:
+    """Fail at startup on a hosted setup that would fail, or go silent, mid-call."""
+    stt_hosted = speech_provider(settings.AGENT_STT_PROVIDER, "AGENT_STT_PROVIDER") == "openrouter"
+    tts_hosted = speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter"
+    if stt_hosted or tts_hosted:
+        _hosted_key(settings)
+        check_openrouter_url(settings)
+    if tts_hosted and _LOCAL_VOICE.fullmatch(settings.AGENT_VOICE_EN.strip()):
+        raise ValueError(
+            f"AGENT_VOICE_EN={settings.AGENT_VOICE_EN!r} is a local voice; with AGENT_TTS_PROVIDER=openrouter "
+            "set a voice the hosted model offers"
+        )
+    if stt_hosted:
+        logger.info("hosted STT: batch per segment (AGENT_STT_MODE is not used); no language detection")
+
+
+def voice_switching(settings: Settings) -> tuple[str, str]:
+    """The (en, pt) voices a detected language may switch between.
+
+    Hosted TTS keeps one voice: a hosted model may have no Portuguese voice, and a
+    wrong one would only fail when a Portuguese turn arrives. Hosted STT reports no
+    language, so it never switches either way.
+    """
+    if speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter":
+        return settings.AGENT_VOICE_EN, settings.AGENT_VOICE_EN
+    return settings.AGENT_VOICE_EN, settings.AGENT_VOICE_PT
+
+
+def _hosted_key(settings: Settings) -> str:
+    key = settings.AGENT_OPENROUTER_API_KEY.get_secret_value().strip()
+    if not key:
+        raise ValueError("AGENT_OPENROUTER_API_KEY is required for a hosted (openrouter) STT or TTS provider")
+    return key
+
+
+def _hosted_stt(settings: Settings) -> openai.STT:
+    return openai.STT(
+        base_url=settings.AGENT_OPENROUTER_BASE_URL.rstrip("/"),
+        api_key=_hosted_key(settings),
+        model=settings.AGENT_STT_MODEL,
+        detect_language=True,
+    )
+
+
+def build_tts(settings: Settings) -> openai.TTS:
+    if speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter":
+        # 24 kHz 16-bit PCM, the same format the local service returns (checked per model).
+        return openai.TTS(
+            base_url=settings.AGENT_OPENROUTER_BASE_URL.rstrip("/"),
+            api_key=_hosted_key(settings),
+            model=settings.AGENT_TTS_MODEL,
+            voice=settings.AGENT_VOICE_EN,
+            response_format="pcm",
+        )
+    return openai.TTS(
+        base_url=settings.AGENT_TTS_URL.rstrip("/") + "/v1",
+        api_key="unused",
+        model="tts-1",
+        voice=settings.AGENT_VOICE_EN,
+        response_format="pcm",
+    )
+
+
 def build_batch_stt(settings: Settings) -> stt.STT[Any]:
     """AGENT_ASR_URL alone, or AGENT_ASR_PRIMARY_URL first with AGENT_ASR_URL as its fallback."""
     batch = _openai_stt(settings.AGENT_ASR_URL)
@@ -117,6 +195,14 @@ def build_stt(settings: Settings, *, vad: Any) -> stt.STT[Any]:
     Built per call: a streaming fallback lasts for the rest of that call only.
     """
     batch = build_batch_stt(settings)
+    if speech_provider(settings.AGENT_STT_PROVIDER, "AGENT_STT_PROVIDER") == "openrouter":
+        # Hosted STT is batch only: the hosted model first, the local ASR as its fallback.
+        return FallbackBatchSTT(
+            primary=_hosted_stt(settings),
+            fallback=batch,
+            primary_timeout_s=settings.AGENT_ASR_PRIMARY_TIMEOUT_S,
+            cooldown_s=settings.AGENT_ASR_PRIMARY_COOLDOWN_S,
+        )
     if stt_mode(settings) == "batch":
         return batch
     url = stream_url(settings.AGENT_ASR_URL, settings.AGENT_ASR_STREAM_URL)
@@ -126,13 +212,7 @@ def build_stt(settings: Settings, *, vad: Any) -> stt.STT[Any]:
 def build_session(settings: Settings, *, vad: Any) -> AgentSession[Any]:
     return AgentSession(
         stt=build_stt(settings, vad=vad),
-        tts=openai.TTS(
-            base_url=settings.AGENT_TTS_URL.rstrip("/") + "/v1",
-            api_key="unused",
-            model="tts-1",
-            voice=settings.AGENT_VOICE_EN,
-            response_format="pcm",
-        ),
+        tts=build_tts(settings),
         llm=openai.LLM(base_url=_PLACEHOLDER_LLM_URL, api_key="unused", model="placeholder"),
         vad=vad,
         turn_handling=turn_handling(settings),  # type: ignore[arg-type]
@@ -166,6 +246,7 @@ class VoiceAgent(Agent):
         self._turn_id = 0
         self.language: str | None = None
         self._fillers = build_fillers(settings)
+        self._log_cascade_turn = True  # the audio agent turns it off while a fallback turn runs
 
     async def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> AsyncIterator[str | FlushSentinel]:
         self._turn_id += 1
@@ -189,6 +270,7 @@ class VoiceAgent(Agent):
         self._ticks_until_audio = False
         self._ticker.stop()  # a new turn starts quiet
         completed = False
+        first_text_s: float | None = None
         turn_tools: dict[str, bool | None] = {"preamble": None}  # None: no tool this turn
         # Ticks started by a progress line: the brain's next words hand them to
         # tts_node, which stops them when those words start sounding.
@@ -238,7 +320,8 @@ class VoiceAgent(Agent):
                     self._ticks_until_audio = True
                     self._ticker.stop_later(s.AGENT_TICKS_MAX_TAIL_S)
                     if outcome["value"] == "ok":  # an apology is not brain latency
-                        metrics.STAGE_SECONDS.labels(stage="brain_first_text").observe(time.monotonic() - started)
+                        first_text_s = time.monotonic() - started
+                        metrics.STAGE_SECONDS.labels(stage="brain_first_text").observe(first_text_s)
                 elif tool_wait["ticking"] and chunk.strip():
                     # The tool is done and the brain speaks again: tick until these
                     # words sound, as after the first words.
@@ -254,6 +337,14 @@ class VoiceAgent(Agent):
                 self._ticks_until_audio = False
                 self._ticker.stop()
         metrics.TURNS.labels(outcome=outcome["value"]).inc()
+        if self._log_cascade_turn:  # only a turn that ran to its end reaches here (a barge-in cancels it)
+            log_cascade_turn(
+                call_id=self._call_id,
+                turn_id=self._turn_id,
+                rounds=0 if turn_tools["preamble"] is None else 1,
+                first_text_s=first_text_s,
+                end="complete" if outcome["value"] == "ok" else "error",
+            )
         if turn_tools["preamble"] is not None:
             metrics.TOOL_TURNS.labels(preamble="yes" if turn_tools["preamble"] else "no").inc()
 
@@ -301,6 +392,7 @@ async def entrypoint(ctx: JobContext) -> None:
         )
     agent: VoiceAgent
     if audio_mode:
+        ensure_clips(settings, shared_clips())  # a line still missing: render again, in the background
         from voice_agent.audio_agent import build_audio_agent  # imports this module
 
         agent, close_audio = build_audio_agent(settings, brain=brain, call_id=call_id, ticker=ticker)
@@ -311,15 +403,20 @@ async def entrypoint(ctx: JobContext) -> None:
     session = build_session(settings, vad=vad)
     state = {"agent": "initializing", "voice": settings.AGENT_VOICE_EN}
 
+    voice_en, voice_pt = voice_switching(settings)
+
+    barge_log = BargeInLog(call_id)
+
     @session.on("user_input_transcribed")
     def _on_transcript(ev: Any) -> None:
+        note = getattr(agent, "note_user_transcript", None)
+        if note is not None:
+            note(ev.transcript)  # a word count for the turn log; the text itself is never logged
         if not ev.is_final:
             return
         if ev.language:
             agent.language = ev.language
-        voice = voice_for_language(
-            ev.language, en=settings.AGENT_VOICE_EN, pt=settings.AGENT_VOICE_PT, current=state["voice"]
-        )
+        voice = voice_for_language(ev.language, en=voice_en, pt=voice_pt, current=state["voice"])
         if voice != state["voice"]:
             state["voice"] = voice
             if session.tts is not None:
@@ -328,11 +425,17 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("agent_state_changed")
     def _on_agent_state(ev: Any) -> None:
         state["agent"] = ev.new_state
+        barge_log.agent_state(ev.new_state)
 
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
         if ev.new_state == "speaking" and state["agent"] == "speaking":
             metrics.BARGE_INS.inc()
+        barge_log.user_state(ev.new_state)
+
+    @session.on("agent_false_interruption")
+    def _on_false_interruption(ev: Any) -> None:
+        barge_log.false_interruption(bool(ev.resumed))
 
     @session.on("metrics_collected")
     def _on_metrics(ev: Any) -> None:
@@ -345,18 +448,25 @@ async def entrypoint(ctx: JobContext) -> None:
     metrics.CALLS.inc()
     logger.info(f"voice call started: {call_id}")
     if noise_filter_mode(settings.AGENT_NOISE_FILTER) == "deepfilter":
+
+        def make_filter() -> DeepFilter:
+            return make_deepfilter(settings)
+
+        # Built off the loop: loading takes a few hundred ms, which stalled the agent on the first frame.
+        filter_task = start_filter_build(make_filter, ctx.add_shutdown_callback)  # overlaps session.start
         # The filter runs at 48 kHz only, so the room input is asked for 48 kHz mono.
         await session.start(
             room=ctx.room,
             agent=agent,
             room_options=room_io.RoomOptions(audio_input=room_io.AudioInputOptions(sample_rate=DENOISE_RATE)),
         )
+        prebuilt = await filter_task
         source = session.input.audio
         if source is None:  # never cost a call: go on without the filter
             logger.warning("noise filter off: the session has no audio input")
             metrics.NOISE_FILTER_FAILURES.labels(reason="no_input").inc()
         else:
-            denoised = DenoisedAudioInput(source, lambda: make_deepfilter(settings))
+            denoised = DenoisedAudioInput(source, make_filter, prebuilt=prebuilt)
             session.input.audio = denoised
 
             async def _close_filter() -> None:
@@ -368,7 +478,8 @@ async def entrypoint(ctx: JobContext) -> None:
     if outbound is not None:
         await run_outbound(ctx, session, settings, outbound, brain=brain)
     elif settings.AGENT_GREETING:
-        await session.say(settings.AGENT_GREETING)
+        # Audio mode: the greeting in the talking model's voice (one voice), from the clip cache.
+        await say_greeting(session, settings, clips=shared_clips() if audio_mode else None)
 
 
 def make_deepfilter(settings: Settings) -> DeepFilter:
@@ -380,6 +491,7 @@ def worker_options(settings: Settings) -> WorkerOptions:
     noise_filter_mode(settings.AGENT_NOISE_FILTER)
     if settings.AGENT_BRAIN.strip().lower() == "audio":
         check_audio_settings(settings)  # no key or a bad inner brain fails here, not on every call
+    check_hosted_speech(settings)
     # Threads, not processes: calls share one VAD model and one metrics registry.
     return WorkerOptions(
         entrypoint_fnc=entrypoint,

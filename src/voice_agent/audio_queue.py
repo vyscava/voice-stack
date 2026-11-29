@@ -39,6 +39,7 @@ class TurnChannel:
         self.queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         self.claimed = False
         self.handle = handle  # the speech it belongs to, when known
+        self.stats: Any = None  # the turn's TurnStats (turn_log.py), when logged
 
     def put(self, kind: str, value: Any = None) -> None:
         self.queue.put_nowait((kind, value))

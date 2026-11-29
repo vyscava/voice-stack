@@ -137,10 +137,23 @@ class OpenAICompatBrain:
                     piece = _delta_content(data)
                     if piece:
                         yield piece
+                    if "length" in data and _finish_reason(data) == "length":
+                        logger.warning(f"brain reply cut off by max_tokens={self._max_tokens}: it ends mid-thought")
                 elif event.endswith(".tool.progress"):
                     progress = _tool_progress(data)
                     if progress is not None:
                         yield progress
+
+    def with_max_tokens(self, max_tokens: int) -> OpenAICompatBrain:
+        """The same brain and client with another token cap (the client is shared: close only one)."""
+        return OpenAICompatBrain(
+            client=self._client,
+            model=self._model,
+            system_prompt=self._system_prompt,
+            extra_body=self._extra_body,
+            max_tokens=max_tokens,
+            session_header=self._session_header,
+        )
 
     def _headers(self, call_id: str) -> dict[str, str] | None:
         """One session per call on endpoints that key conversations by a header.
@@ -255,6 +268,15 @@ def _delta_content(data: str) -> str | None:
     return content if isinstance(content, str) else None
 
 
+def _finish_reason(data: str) -> str | None:
+    try:
+        choices = json.loads(data).get("choices") or []
+        reason = choices[0].get("finish_reason") if choices else None
+    except (ValueError, AttributeError, IndexError):
+        return None
+    return reason if isinstance(reason, str) else None
+
+
 def _tool_progress(data: str) -> ToolProgress | None:
     try:
         obj = json.loads(data)
@@ -287,6 +309,7 @@ def build_brain(settings: Settings) -> Brain:
             model=settings.AGENT_LLM_MODEL,
             system_prompt=settings.AGENT_SYSTEM_PROMPT,
             extra_body=parse_extra_body(settings.AGENT_LLM_EXTRA_BODY),
+            max_tokens=settings.AGENT_LLM_MAX_TOKENS,
             session_header=settings.AGENT_LLM_SESSION_HEADER,
         )
     if kind == "nats":
