@@ -28,9 +28,10 @@ from livekit.plugins import openai, silero
 from core.settings import Settings, get_settings
 from voice_agent import metrics
 from voice_agent.audio_brain import check_audio_settings, check_openrouter_url, inner_settings
+from voice_agent.audio_clips import say_greeting, shared_clips
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
-from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode
+from voice_agent.denoise import DeepFilter, DenoisedAudioInput, build_filter_off_loop, noise_filter_mode
 from voice_agent.fallback_stt import FallbackBatchSTT
 from voice_agent.fillers import Filler, FillerPicker, parse_phrases
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
@@ -423,6 +424,12 @@ async def entrypoint(ctx: JobContext) -> None:
     metrics.CALLS.inc()
     logger.info(f"voice call started: {call_id}")
     if noise_filter_mode(settings.AGENT_NOISE_FILTER) == "deepfilter":
+
+        def make_filter() -> DeepFilter:
+            return make_deepfilter(settings)
+
+        # Built off the loop: loading takes a few hundred ms, which stalled the agent on the first frame.
+        prebuilt = await build_filter_off_loop(make_filter)
         # The filter runs at 48 kHz only, so the room input is asked for 48 kHz mono.
         await session.start(
             room=ctx.room,
@@ -433,8 +440,10 @@ async def entrypoint(ctx: JobContext) -> None:
         if source is None:  # never cost a call: go on without the filter
             logger.warning("noise filter off: the session has no audio input")
             metrics.NOISE_FILTER_FAILURES.labels(reason="no_input").inc()
+            if prebuilt is not None:
+                prebuilt.close()
         else:
-            denoised = DenoisedAudioInput(source, lambda: make_deepfilter(settings))
+            denoised = DenoisedAudioInput(source, make_filter, prebuilt=prebuilt)
             session.input.audio = denoised
 
             async def _close_filter() -> None:
@@ -446,7 +455,8 @@ async def entrypoint(ctx: JobContext) -> None:
     if outbound is not None:
         await run_outbound(ctx, session, settings, outbound, brain=brain)
     elif settings.AGENT_GREETING:
-        await session.say(settings.AGENT_GREETING)
+        # Audio mode: the greeting in the talking model's voice (one voice), from the clip cache.
+        await say_greeting(session, settings, clips=shared_clips() if audio_mode else None)
 
 
 def make_deepfilter(settings: Settings) -> DeepFilter:

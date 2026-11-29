@@ -15,6 +15,7 @@ import uvicorn
 from livekit.agents import cli
 
 from core.settings import get_settings
+from voice_agent.audio_clips import start_clip_render
 from voice_agent.audio_persona import start_persona_refresh
 from voice_agent.web import app
 from voice_agent.worker import worker_options
@@ -42,6 +43,7 @@ def main() -> None:
     options = worker_options(settings)
     if settings.AGENT_BRAIN.strip().lower() == "audio":
         start_persona_refresh(settings)  # the inner brain writes the talking model's persona
+        start_clip_render(settings)  # the fixed lines, rendered in the talking model's voice
     cli.run_app(options)
 
 

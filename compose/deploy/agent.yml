@@ -63,6 +63,7 @@ services:
       # writes one itself; this is the default until then).
       AGENT_AUDIO_MODEL: ${AGENT_AUDIO_MODEL:-openai/gpt-audio-mini}
       AGENT_AUDIO_VOICE: ${AGENT_AUDIO_VOICE:-alloy}
+      AGENT_AUDIO_ASK_MAX_TOKENS: ${AGENT_AUDIO_ASK_MAX_TOKENS:-800}
       AGENT_AUDIO_TIMEOUT_S: ${AGENT_AUDIO_TIMEOUT_S:-5.0}
       AGENT_AUDIO_PERSONA: ${AGENT_AUDIO_PERSONA:-You are a friendly, helpful voice assistant on a phone call. Be warm, natural and to the point.}
       AGENT_AUDIO_PERSONA_TTL_S: ${AGENT_AUDIO_PERSONA_TTL_S:-21600}
@@ -98,6 +99,7 @@ services:
       AGENT_LLM_URL: ${AGENT_LLM_URL:-}
       AGENT_LLM_MODEL: ${AGENT_LLM_MODEL:-}
       AGENT_LLM_API_KEY: ${AGENT_LLM_API_KEY:-unused}
+      AGENT_LLM_MAX_TOKENS: ${AGENT_LLM_MAX_TOKENS:-300}
       AGENT_LLM_EXTRA_BODY: ${AGENT_LLM_EXTRA_BODY:-}
       # One brain session per call. The deployed brain (a Hermes api_server)
       # otherwise keys sessions on the first user message and merges calls.

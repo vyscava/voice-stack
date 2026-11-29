@@ -44,6 +44,7 @@ from voice_agent.audio_brain import (
     ToolCall,
     build_audio_turn,
 )
+from voice_agent.audio_clips import ClipCache, clip_lines, frames_of, shared_clips
 from voice_agent.audio_persona import PersonaCache, shared_persona
 from voice_agent.audio_queue import FrameBuilder, Segment, TurnChannel, current_speech_handle
 from voice_agent.brains import Brain, Turn, history_from_chat_items
@@ -85,10 +86,21 @@ async def ask_inner(brain: Brain, question: str, *, call_id: str, turn_id: int, 
 
 
 class AudioVoiceAgent(VoiceAgent):
-    def __init__(self, *, audio: AudioTurn, persona: PersonaCache, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        audio: AudioTurn,
+        persona: PersonaCache,
+        clips: ClipCache | None = None,
+        ask_brain: Brain | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._audio = audio
         self._persona = persona
+        self._clips = clips or ClipCache()  # empty: every fixed line is spoken by the TTS
+        self._fixed_lines = set(clip_lines(self._settings))
+        self._ask_brain = ask_brain or self._brain  # answers ask_assistant (its own token cap)
         self._failures = 0
         self._channels: deque[TurnChannel] = deque()
 
@@ -266,7 +278,7 @@ class AudioVoiceAgent(VoiceAgent):
         """
         s, lang = self._settings, self.language
         task = asyncio.ensure_future(
-            ask_inner(self._brain, question, call_id=self._call_id, turn_id=turn.number, language=lang)
+            ask_inner(self._ask_brain, question, call_id=self._call_id, turn_id=turn.number, language=lang)
         )
         first = s.AGENT_ACK_AFTER_S if s.AGENT_ACK_AFTER_S > 0 else s.AGENT_FILLER_AFTER_S
         stages: list[tuple[float, Callable[[], Any]]] = []
@@ -319,6 +331,12 @@ class AudioVoiceAgent(VoiceAgent):
                 return channel
         return None
 
+    def _clip_for(self, value: Any) -> bytes | None:
+        if not isinstance(value, str):
+            return None
+        s = self._settings
+        return self._clips.get(s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE, value)
+
     async def tts_node(self, text: AsyncIterable[str], model_settings: Any) -> AsyncIterator[rtc.AudioFrame]:
         channel = self._claim()
         if channel is None:  # a greeting, an opening, a cascade call: plain TTS
@@ -347,6 +365,14 @@ class AudioVoiceAgent(VoiceAgent):
                     continue  # a line's end with nothing before it
                 for frame in frames.flush():
                     yield frame
+                clip = self._clip_for(value)
+                if clip is not None:  # a fixed line: the audio model's own voice, not the TTS's
+                    metrics.AUDIO_CLIPS.labels(source="cached").inc()
+                    async for frame in frames_of(clip):
+                        yield frame
+                    continue
+                if isinstance(value, str) and value.strip() in self._fixed_lines:
+                    metrics.AUDIO_CLIPS.labels(source="tts").inc()  # no clip rendered yet
                 segment = Segment(channel, (kind, value))
                 async for frame in super().tts_node(segment.texts(), model_settings):
                     yield frame
@@ -364,7 +390,17 @@ def build_audio_agent(
 ) -> tuple[AudioVoiceAgent, Callable[[], Coroutine[Any, Any, None]]]:
     """The agent for one call, and what closes its HTTP client with the call."""
     audio = build_audio_turn(settings)
+    # The same brain and client with the larger cap for ask_assistant answers (a list can be long).
+    with_cap = getattr(brain, "with_max_tokens", None)
+    ask_brain = with_cap(settings.AGENT_AUDIO_ASK_MAX_TOKENS) if with_cap is not None else brain
     agent = AudioVoiceAgent(
-        audio=audio, persona=shared_persona(settings), brain=brain, settings=settings, call_id=call_id, ticker=ticker
+        audio=audio,
+        persona=shared_persona(settings),
+        clips=shared_clips(),
+        ask_brain=ask_brain,
+        brain=brain,
+        settings=settings,
+        call_id=call_id,
+        ticker=ticker,
     )
     return agent, audio.aclose

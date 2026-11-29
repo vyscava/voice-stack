@@ -13,6 +13,7 @@ raw audio passes through.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import logging
 import time
@@ -159,15 +160,19 @@ class HopBuffer:
 class DenoisedAudioInput(io.AudioInput):
     """Wraps the session's audio input and filters every 48 kHz mono frame.
 
-    ``make_filter`` is called once, on the first frame, so a library that
-    cannot load fails inside the call (pass-through), not at session start.
+    ``prebuilt`` is a filter created off the event loop at session start (building one
+    takes a few hundred ms, which would block the loop on the first frame). Without it
+    ``make_filter`` is called once, on the first frame, so a library that cannot load
+    fails inside the call (pass-through), not at session start.
     """
 
-    def __init__(self, source: io.AudioInput, make_filter: Callable[[], Any]) -> None:
+    def __init__(self, source: io.AudioInput, make_filter: Callable[[], Any], *, prebuilt: Any = None) -> None:
         super().__init__(label="denoised", source=source)
         self._make_filter = make_filter
         self._buffer: HopBuffer | None = None
-        self._filter: Any = None
+        self._filter: Any = prebuilt
+        if prebuilt is not None:
+            self._buffer = HopBuffer(prebuilt.process)
         self._failed = False
 
     async def __anext__(self) -> rtc.AudioFrame:
@@ -217,6 +222,15 @@ class DenoisedAudioInput(io.AudioInput):
             except Exception:
                 pass
             self._filter = None
+
+
+async def build_filter_off_loop(make_filter: Callable[[], Any]) -> Any:
+    """A filter built on a worker thread, or None when it cannot be (the lazy path then reports it)."""
+    try:
+        return await asyncio.to_thread(make_filter)
+    except Exception:
+        logger.warning("noise filter not preloaded; it will be tried on the first frame", exc_info=True)
+        return None
 
 
 def noise_filter_mode(raw: str) -> str:

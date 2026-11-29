@@ -324,7 +324,17 @@ class Settings(BaseSettings):
     # AGENT_BRAIN=audio: a talking model speaks, the regular brain (AGENT_BRAIN_INNER)
     # answers whatever needs tools, memory or knowledge (voice_agent/audio_brain.py).
     AGENT_AUDIO_MODEL: str = Field(default="openai/gpt-audio-mini", description="Talking model for AGENT_BRAIN=audio.")
-    AGENT_AUDIO_VOICE: str = Field(default="alloy", description="Voice the talking model speaks with.")
+    AGENT_AUDIO_VOICE: str = Field(
+        default="alloy",
+        description=(
+            "Voice the talking model speaks with, and the greeting, fillers and apology are rendered in. "
+            "Accepted by gpt-audio-mini on OpenRouter: alloy, shimmer, coral, marin, sage, nova."
+        ),
+    )
+    AGENT_AUDIO_ASK_MAX_TOKENS: int = Field(
+        default=800,
+        description="Token cap of the inner brain's answer to ask_assistant (AGENT_LLM_MAX_TOKENS elsewhere).",
+    )
     AGENT_AUDIO_TIMEOUT_S: float = Field(
         default=5.0,
         description="Wait this long for the talking model's first audio before answering with the text brain.",
@@ -370,6 +380,7 @@ class Settings(BaseSettings):
     AGENT_LLM_URL: str = Field(default="http://localhost:8080/v1", description="OpenAI-compatible base URL.")
     AGENT_LLM_MODEL: str = Field(default="default", description="Model name sent to the OpenAI-compatible endpoint.")
     AGENT_LLM_API_KEY: str = Field(default="unused", description="API key for the OpenAI-compatible endpoint.")
+    AGENT_LLM_MAX_TOKENS: int = Field(default=300, description="Token cap of one openai-brain reply.")
     AGENT_LLM_EXTRA_BODY: str = Field(
         default="", description='JSON merged into each request, e.g. {"chat_template_kwargs":{"enable_thinking":false}}'
     )

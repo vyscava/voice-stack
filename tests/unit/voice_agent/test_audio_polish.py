@@ -1,0 +1,364 @@
+"""One voice (cached clips), the token caps, and the noise filter built off the event loop."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from livekit import rtc
+from livekit.agents import FlushSentinel
+
+from core.settings import Settings
+from tests.unit.voice_agent.audio_fakes import FakeAudio, audio_turn
+from tests.unit.voice_agent.test_audio_agent import Inner, make, run, text_stream
+from tests.unit.voice_agent.test_brains import FakeStreamingCall, _client
+from tests.unit.voice_agent.test_denoise import HOP, SAMPLE_RATE, Halve, Source, drain, frame
+from voice_agent import audio_agent, metrics, worker
+from voice_agent.audio_brain import AudioError, Pcm
+from voice_agent.audio_clips import ClipCache, clip_lines, frames_of, render_clip, render_missing, say_greeting
+from voice_agent.brains import OpenAICompatBrain, Turn, build_brain
+from voice_agent.denoise import DenoisedAudioInput, build_filter_off_loop
+
+MODEL, VOICE = "openai/gpt-audio-mini", "alloy"
+PCM = b"\x03\x00" * 480 * 5  # 100 ms
+
+
+def settings(**kw) -> Settings:
+    base = {
+        "AGENT_GREETING": "Hi, I'm listening.",
+        "AGENT_MSG_FILLER": "Hmm, let me think.",
+        "AGENT_MSG_FILLER_PT": "Hum, deixa eu pensar.",
+        "AGENT_MSG_PROGRESS": "Still checking.|Almost there.",
+        "AGENT_MSG_PROGRESS_PT": "Ainda estou verificando.",
+        "AGENT_MSG_APOLOGY": "Sorry!",
+        "AGENT_MSG_APOLOGY_PT": "Desculpa!",
+    }
+    base.update(kw)
+    return Settings(**base)
+
+
+# ---- which lines, and the cache ---------------------------------------------------------
+
+
+def test_clip_lines_cover_greeting_fillers_progress_and_apology_in_both_languages():
+    assert clip_lines(settings()) == [
+        "Hi, I'm listening.",
+        "Hmm, let me think.",
+        "Hum, deixa eu pensar.",
+        "Still checking.",
+        "Almost there.",
+        "Ainda estou verificando.",
+        "Sorry!",
+        "Desculpa!",
+    ]
+    assert "Hi" not in " ".join(clip_lines(settings(AGENT_GREETING="")))
+    assert clip_lines(settings(AGENT_MSG_APOLOGY_PT="Sorry!")).count("Sorry!") == 1  # no duplicates
+
+
+def test_the_cache_is_keyed_by_model_voice_and_text():
+    cache = ClipCache()
+    cache.put(MODEL, "alloy", "Hello. ", PCM)
+    assert cache.get(MODEL, "alloy", "Hello.") == PCM  # lookups ignore the trailing space the queue adds
+    assert cache.get(MODEL, "nova", "Hello.") is None  # another voice never plays alloy's clip
+    assert cache.get("other/model", "alloy", "Hello.") is None
+
+
+@pytest.mark.asyncio
+async def test_a_clip_is_requested_as_repeat_exactly_with_the_configured_voice_and_returns_its_pcm():
+    seen = {}
+
+    def handler(request):
+        import httpx
+
+        seen["body"] = json.loads(request.content)
+        from tests.unit.voice_agent.audio_fakes import b64, delta, sse
+
+        return httpx.Response(200, content=sse(delta(audio={"data": b64(PCM), "transcript": "x"})))
+
+    pcm = await render_clip(audio_turn(handler), "Hmm, let me think.")
+    assert pcm == PCM
+    assert seen["body"]["messages"][-1] == {"role": "user", "content": "Repeat exactly: Hmm, let me think."}
+    assert "tools" not in seen["body"]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_or_failed_render_is_an_audio_error_and_never_cached():
+    with pytest.raises(AudioError, match="no audio"):
+        await render_clip(FakeAudio([]), "x")
+    with pytest.raises(AudioError, match="timed out"):
+        await render_clip(FakeAudio([5.0, Pcm(PCM)]), "x", timeout_s=0.05)
+
+
+@pytest.mark.asyncio
+async def test_render_missing_renders_what_is_absent_and_reports_failures():
+    s = settings(AGENT_MSG_APOLOGY_PT="", AGENT_MSG_PROGRESS="Still checking.", AGENT_MSG_PROGRESS_PT="")
+    lines = clip_lines(s)
+    cache = ClipCache()
+    cache.put(MODEL, VOICE, lines[0], PCM)  # already there: not rendered again
+    scripts = [[Pcm(PCM)]] * (len(lines) - 2) + [[AudioError("boom")]]
+    audio = FakeAudio(*scripts)
+    assert await render_missing(s, cache, audio) == 1
+    assert len(audio.requests) == len(lines) - 1
+    assert [cache.get(MODEL, VOICE, line) is not None for line in lines] == [True] * (len(lines) - 1) + [False]
+
+
+@pytest.mark.asyncio
+async def test_frames_of_makes_20ms_24khz_frames():
+    frames = [f async for f in frames_of(PCM)]
+    assert [f.samples_per_channel for f in frames] == [480] * 5 and frames[0].sample_rate == 24000
+
+
+# ---- the greeting -----------------------------------------------------------------------
+
+
+class Session:
+    def __init__(self):
+        self.calls: list[tuple] = []
+
+    async def say(self, text, **kw):
+        self.calls.append((text, kw))
+
+
+@pytest.mark.asyncio
+async def test_the_greeting_plays_the_cached_clip_through_say_audio():
+    s = settings()
+    cache = ClipCache()
+    cache.put(MODEL, VOICE, s.AGENT_GREETING, PCM)
+    session = Session()
+    before = metrics.AUDIO_CLIPS.labels(source="cached")._value.get()
+    await say_greeting(session, s, clips=cache)
+    ((text, kw),) = session.calls
+    assert text == "Hi, I'm listening."
+    assert sum([f.samples_per_channel async for f in kw["audio"]]) == 2400  # the clip's frames, not TTS
+    assert metrics.AUDIO_CLIPS.labels(source="cached")._value.get() == before + 1
+
+
+@pytest.mark.asyncio
+async def test_the_greeting_uses_tts_when_no_clip_is_ready_or_outside_audio_mode():
+    s = settings()
+    session = Session()
+    await say_greeting(session, s, clips=ClipCache())
+    await say_greeting(session, s, clips=None)
+    assert session.calls == [("Hi, I'm listening.", {}), ("Hi, I'm listening.", {})]
+
+
+def test_say_accepts_an_audio_argument_in_this_livekit():
+    import inspect
+
+    from livekit.agents import AgentSession
+
+    assert "audio" in inspect.signature(AgentSession.say).parameters
+
+
+# ---- fillers and the apology in tts_node ------------------------------------------------
+
+
+def tts_spy(monkeypatch):
+    spoken: list[list] = []
+
+    async def fake_tts(self, text, model_settings):
+        spoken.append([t async for t in text])
+        yield rtc.AudioFrame(b"\x09\x00" * 480, 24000, 1, 480)
+
+    monkeypatch.setattr(worker.VoiceAgent, "tts_node", fake_tts)
+    return spoken
+
+
+def agent_with(clips):
+    agent = make(FakeAudio(), AGENT_GREETING="Hi.")
+    agent._clips = clips
+    return agent
+
+
+async def play(agent, *items):
+    channel = audio_agent.TurnChannel()
+    agent._channels.append(channel)
+    for kind, value in items:
+        channel.put(kind, value)
+    channel.put("end")
+    return [f async for f in agent.tts_node(text_stream("transcript"), None)]
+
+
+@pytest.mark.asyncio
+async def test_a_filler_plays_its_cached_clip_and_not_the_tts(monkeypatch):
+    spoken = tts_spy(monkeypatch)
+    agent = agent_with(ClipCache())
+    s = agent._settings
+    agent._clips.put(s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE, "Hmm, let me think.", PCM)
+    before = metrics.AUDIO_CLIPS.labels(source="cached")._value.get()
+    frames = await play(agent, ("tts", "Hmm, let me think. "), ("tts", FlushSentinel()), ("pcm", b"\x05\x00" * 480))
+    assert spoken == []  # the TTS was never asked
+    assert b"".join(bytes(f.data) for f in frames) == PCM + b"\x05\x00" * 480
+    assert metrics.AUDIO_CLIPS.labels(source="cached")._value.get() == before + 1
+
+
+@pytest.mark.asyncio
+async def test_the_apology_plays_its_cached_clip(monkeypatch):
+    spoken = tts_spy(monkeypatch)
+    agent = agent_with(ClipCache())
+    s = agent._settings
+    agent._clips.put(s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE, s.AGENT_MSG_APOLOGY, PCM)
+    frames = await play(agent, ("tts", s.AGENT_MSG_APOLOGY))
+    assert spoken == [] and b"".join(bytes(f.data) for f in frames) == PCM
+
+
+@pytest.mark.asyncio
+async def test_a_line_with_no_clip_falls_back_to_the_tts_and_dynamic_text_always_does(monkeypatch):
+    spoken = tts_spy(monkeypatch)
+    agent = agent_with(ClipCache())  # nothing rendered yet
+    before = metrics.AUDIO_CLIPS.labels(source="tts")._value.get()
+    frames = await play(agent, ("tts", "Hmm, let me think. "), ("tts", FlushSentinel()), ("tts", "Dynamic answer."))
+    assert spoken == [["Hmm, let me think. "], ["Dynamic answer."]]
+    assert len(frames) == 2
+    assert metrics.AUDIO_CLIPS.labels(source="tts")._value.get() == before + 1  # only the fixed line counts
+
+
+@pytest.mark.asyncio
+async def test_a_clip_for_another_voice_is_not_played(monkeypatch):
+    spoken = tts_spy(monkeypatch)
+    agent = agent_with(ClipCache())
+    agent._clips.put(agent._settings.AGENT_AUDIO_MODEL, "nova", "Hmm, let me think.", PCM)  # the call speaks alloy
+    await play(agent, ("tts", "Hmm, let me think. "))
+    assert spoken == [["Hmm, let me think. "]]
+
+
+@pytest.mark.asyncio
+async def test_the_think_filler_of_a_tool_turn_reaches_tts_node_as_the_cached_clip(monkeypatch):
+    """End to end through llm_node: the queue the agent builds, then played by tts_node."""
+    from voice_agent.audio_brain import ToolCall
+
+    spoken = tts_spy(monkeypatch)
+    ask = ToolCall("c1", "ask_assistant", json.dumps({"question": "q"}))
+    agent = make(FakeAudio([ask], [Pcm(b"\x07\x00" * 480)]), Inner(delay=0.2), AGENT_ACK_AFTER_S=0.03)
+    s = agent._settings
+    agent._clips.put(s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE, s.AGENT_MSG_FILLER, PCM)
+    await run(agent)
+    channel = agent._channels[-1]
+    played = [f async for f in agent.tts_node(text_stream("t"), None)]
+    assert spoken == [] and channel.claimed
+    assert b"".join(bytes(f.data) for f in played) == PCM + b"\x07\x00" * 480
+
+
+# ---- token caps -------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_agent_llm_max_tokens_reaches_the_request():
+    client, completions = _client(["ok"])
+    brain = build_brain(Settings(AGENT_BRAIN="openai", AGENT_LLM_MAX_TOKENS=777))
+    assert brain._max_tokens == 777
+    assert build_brain(Settings(AGENT_BRAIN="openai"))._max_tokens == 300  # default: nothing changes
+    brain._client = client
+    _ = [c async for c in brain.reply([Turn("user", "hi")], call_id="c", turn_id=1, language=None)]
+    assert completions.kwargs["max_tokens"] == 777
+
+
+@pytest.mark.asyncio
+async def test_the_ask_brain_has_its_own_cap_on_the_same_client():
+    client, completions = _client(["ok"])
+    brain = OpenAICompatBrain(client=client, model="m", system_prompt="s", max_tokens=300)
+    ask = brain.with_max_tokens(800)
+    assert ask._client is client and ask is not brain
+    _ = [c async for c in ask.reply([Turn("user", "hi")], call_id="c", turn_id=1, language=None)]
+    assert completions.kwargs["max_tokens"] == 800
+    _ = [c async for c in brain.reply([Turn("user", "hi")], call_id="c", turn_id=1, language=None)]
+    assert completions.kwargs["max_tokens"] == 300
+
+
+def test_build_audio_agent_gives_ask_assistant_the_ask_cap_and_leaves_the_brain_alone():
+    s = settings(AGENT_BRAIN="audio", AGENT_AUDIO_ASK_MAX_TOKENS=1234, AGENT_LLM_MAX_TOKENS=300)
+    brain = OpenAICompatBrain(client=SimpleNamespace(), model="m", system_prompt="s", max_tokens=300)
+    agent, _ = audio_agent.build_audio_agent(s, brain=brain, call_id="c")
+    assert agent._ask_brain._max_tokens == 1234 and agent._brain._max_tokens == 300
+
+
+def test_the_audio_defaults_keep_300_and_800():
+    s = Settings()
+    assert (s.AGENT_LLM_MAX_TOKENS, s.AGENT_AUDIO_ASK_MAX_TOKENS) == (300, 800)
+    for voice in ("shimmer", "coral", "marin", "sage", "nova"):
+        assert voice in Settings.model_fields["AGENT_AUDIO_VOICE"].description
+    assert s.AGENT_AUDIO_VOICE == "alloy"
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_by_the_token_cap_is_logged_at_warning(caplog):
+    caplog.set_level(logging.WARNING, logger="voice_agent")
+    lines = [
+        "data: " + json.dumps({"choices": [{"delta": {"content": "one, two,"}}]}),
+        "",
+        "data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+        "",
+        "data: [DONE]",
+        "",
+    ]
+    client, completions = _client([])
+    completions.create = lambda **kw: FakeStreamingCall(lines, [])
+    brain = OpenAICompatBrain(client=client, model="m", system_prompt="s", max_tokens=42)
+    out = [c async for c in brain.reply([Turn("user", "list")], call_id="c", turn_id=1, language=None)]
+    assert out == ["one, two,"]
+    assert "cut off by max_tokens=42" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_normal_finish_is_not_logged(caplog):
+    caplog.set_level(logging.WARNING, logger="voice_agent")
+    lines = [
+        "data: " + json.dumps({"choices": [{"delta": {"content": "a long answer"}, "finish_reason": "stop"}]}),
+        "",
+        "data: [DONE]",
+        "",
+    ]
+    client, completions = _client([])
+    completions.create = lambda **kw: FakeStreamingCall(lines, [])
+    brain = OpenAICompatBrain(client=client, model="m", system_prompt="s")
+    _ = [c async for c in brain.reply([Turn("user", "x")], call_id="c", turn_id=1, language=None)]
+    assert "cut off" not in caplog.text
+
+
+# ---- noise filter off the loop ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_filter_is_built_on_a_worker_thread():
+    threads = []
+
+    def make_filter():
+        threads.append(threading.current_thread())
+        return Halve()
+
+    built = await build_filter_off_loop(make_filter)
+    assert isinstance(built, Halve) and threads[0] is not threading.main_thread()
+    assert threads[0] is not threading.current_thread()
+
+
+@pytest.mark.asyncio
+async def test_a_filter_that_cannot_be_built_gives_none_so_the_lazy_path_reports_it():
+    def broken():
+        raise OSError("cannot open shared object")
+
+    assert await build_filter_off_loop(broken) is None
+
+
+def test_a_prebuilt_filter_is_used_without_calling_make_filter_on_the_first_frame():
+    halve = Halve()
+    calls = []
+    samples = np.full(2400, 0.4, dtype=np.float32)
+    inp = DenoisedAudioInput(
+        Source([frame(samples), frame(samples)]), lambda: calls.append(1) or Halve(), prebuilt=halve
+    )
+    first, second = drain(inp, 2)
+    assert calls == [] and halve.hops == 10 and first.sample_rate == SAMPLE_RATE
+    inp.close()
+    assert halve.closed
+
+
+def test_without_a_prebuilt_filter_the_lazy_path_still_builds_on_the_first_frame():
+    halve = Halve()
+    samples = np.full(HOP * 2, 0.4, dtype=np.float32)
+    inp = DenoisedAudioInput(Source([frame(samples)]), lambda: halve, prebuilt=None)
+    drain(inp, 1)
+    assert halve.hops == 2
