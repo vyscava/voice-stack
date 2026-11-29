@@ -335,6 +335,27 @@ class Settings(BaseSettings):
         default=45.0,
         description="How long ask_assistant waits for the inner brain (AGENT_BRAIN_TIMEOUT_S bounds normal turns).",
     )
+    AGENT_AUDIO_MISSED_TTL_S: float = Field(
+        default=86400.0,
+        description=(
+            "A late answer the caller never heard (the call ended first) is told at the start of their next call "
+            "within this many seconds. Kept in memory per caller phone number. 0 = never."
+        ),
+    )
+    AGENT_AUDIO_MISSED_CALLERS: str = Field(
+        default="",
+        description=(
+            "Comma-separated SIP callers (<inbound trunk id>/<number>, as the call-start missed_answers log line "
+            "shows them) whose missed answers are kept and told on their next call. Empty = nobody."
+        ),
+    )
+    AGENT_AUDIO_SELF_MODEL: str = Field(
+        default="",
+        description=(
+            "Who is who, appended to the talking model's persona: what it is, what ask_assistant reaches, and the "
+            "other agents the caller may name. Empty = none."
+        ),
+    )
     AGENT_AUDIO_ASK_BACKGROUND_S: float = Field(
         default=240.0,
         description=(

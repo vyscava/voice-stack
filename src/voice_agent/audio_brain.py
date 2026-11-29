@@ -39,7 +39,8 @@ ASK_TOOL: dict[str, Any] = {
         "description": (
             "Ask the home assistant, the brain that has tools, memory and knowledge, about anything beyond small "
             "talk: the house, servers, calendar, tasks, or any fact you do not know. Pass the caller's question "
-            "with the context it needs."
+            "with the context it needs, as a question that stands on its own; when the caller means a specific "
+            "person or agent, name them in it. Several questions can run at once."
         ),
         "parameters": {
             "type": "object",
