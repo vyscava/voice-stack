@@ -48,6 +48,7 @@ from voice_agent.audio_clips import ClipCache, clip_lines, frames_of, shared_cli
 from voice_agent.audio_persona import PersonaCache, shared_persona
 from voice_agent.audio_queue import FrameBuilder, Segment, TurnChannel, current_speech_handle
 from voice_agent.brains import Brain, Turn, history_from_chat_items
+from voice_agent.turn_log import TurnStats
 from voice_agent.worker import VoiceAgent, apology_for
 
 logger = logging.getLogger("voice_agent")
@@ -77,6 +78,7 @@ class _Turn:
         self.ask_ok = True  # the last ask_assistant got an answer
         self.failed = False  # ended with an apology or an error after audio began
         self.held: list[str] = []  # transcript not yet released: it is shown only once audio exists
+        self.stats: Any = None  # TurnStats, set by llm_node
 
 
 async def ask_inner(brain: Brain, question: str, *, call_id: str, turn_id: int, language: str | None) -> str:
@@ -103,12 +105,25 @@ class AudioVoiceAgent(VoiceAgent):
         self._ask_brain = ask_brain or self._brain  # answers ask_assistant (its own token cap)
         self._failures = 0
         self._channels: deque[TurnChannel] = deque()
+        self._words = (0.0, 0)  # (when, word count) of the latest user transcript: never the text
+
+    def note_user_transcript(self, text: str) -> None:
+        """Called for every transcript event: keeps how many words, for the turn log."""
+        self._words = (time.monotonic(), len(text.split()))
+
+    def _user_words_since(self, since: float) -> int:
+        when, count = self._words
+        return count if when >= since else 0
 
     # ---- llm_node: run the turn, yield the transcript ----------------------------------
 
     async def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> AsyncIterator[Any]:
         while self._channels:  # a channel nobody played (its speech never started) is stale
-            self._channels.popleft().end()
+            stale = self._channels.popleft()
+            stale.end()
+            if stale.stats is not None:
+                stale.stats.tts_expected = False
+                stale.stats.emit_when_ready()
         if self._failures >= MAX_FAILURES:  # the audio path keeps failing: the cascade, for good
             metrics.AUDIO_TURNS.labels(outcome="fallback").inc()
             async for chunk in super().llm_node(chat_ctx, tools, model_settings):
@@ -120,6 +135,10 @@ class AudioVoiceAgent(VoiceAgent):
         self._channels.append(channel)
         self._turn_id += 1
         turn = _Turn(self._turn_id)
+        stats = channel.stats = turn.stats = TurnStats(
+            call_id=self._call_id, turn_id=self._turn_id, handle=channel.handle
+        )
+        stats.user_words = self._user_words_since
         history = history_from_chat_items(chat_ctx.items, strip_prefixes=self._fillers.phrases())
         completed = False
         fallback: _Fallback | None = None
@@ -147,6 +166,13 @@ class AudioVoiceAgent(VoiceAgent):
                 with contextlib.suppress(ValueError):
                     self._channels.remove(channel)
                 channel.end()
+                if not channel.claimed:
+                    stats.tts_expected = False  # no tts_node will come to finish the line
+            stats.fell_back = fallback is not None
+            stats.mode = "fallback" if stats.fell_back else "audio"
+            stats.failed = turn.failed or not completed
+            stats.llm_done = True
+            stats.emit_when_ready()
 
     async def _answer_by_text(
         self, fallback: _Fallback, chat_ctx: Any, tools: Any, model_settings: Any, channel: TurnChannel
@@ -157,10 +183,14 @@ class AudioVoiceAgent(VoiceAgent):
             yield fallback.answer
             return
         self._turn_id -= 1  # the cascade numbers its own turn
-        async for chunk in super().llm_node(chat_ctx, tools, model_settings):
-            channel.put("tts", chunk)
-            if not isinstance(chunk, FlushSentinel):
-                yield chunk
+        self._log_cascade_turn = False  # this turn's line says mode=fallback
+        try:
+            async for chunk in super().llm_node(chat_ctx, tools, model_settings):
+                channel.put("tts", chunk)
+                if not isinstance(chunk, FlushSentinel):
+                    yield chunk
+        finally:
+            self._log_cascade_turn = True
 
     def _messages(self, history: list[Turn]) -> list[dict[str, Any]]:
         return [{"role": "system", "content": self._persona.prompt()}] + [
@@ -185,6 +215,7 @@ class AudioVoiceAgent(VoiceAgent):
                                 for text in self._release(turn):
                                     turn.said = True
                                     yield text
+                            turn.stats.received(event.data)
                             channel.put("pcm", event.data)
                         elif round_audio:
                             turn.said = True
@@ -212,6 +243,7 @@ class AudioVoiceAgent(VoiceAgent):
                     ],
                 }
             )
+            turn.stats.rounds += 1
             turn.held.clear()  # words said before a tool are not part of the answer
             for call in calls:
                 turn.tool_ran = True
@@ -230,6 +262,7 @@ class AudioVoiceAgent(VoiceAgent):
         if not turn.spoke:
             turn.spoke = True
             metrics.STAGE_SECONDS.labels(stage="audio_first_audio").observe(time.monotonic() - turn.started)
+            turn.stats.first_audio()
         held, turn.held = turn.held, []
         return held or ([] if turn.said else [" "])
 
@@ -343,7 +376,21 @@ class AudioVoiceAgent(VoiceAgent):
             async for frame in super().tts_node(text, model_settings):
                 yield frame
             return
+        stats = channel.stats
+        try:
+            async with contextlib.aclosing(self._play(channel, text, model_settings)) as frames:
+                async for frame in frames:
+                    if stats is not None:
+                        stats.played(frame.duration)  # frames handed to LiveKit, whatever voice made them
+                    yield frame
+        finally:
+            if stats is not None:
+                stats.tts_done = True
+                stats.emit_when_ready()
 
+    async def _play(
+        self, channel: TurnChannel, text: AsyncIterable[str], model_settings: Any
+    ) -> AsyncGenerator[Any, None]:
         async def drain() -> None:
             async for _ in text:  # the transcript: its audio is on the queue already
                 pass

@@ -39,6 +39,7 @@ from voice_agent.policy import guarded, preemptive_generation_allowed, voice_for
 from voice_agent.stream_audio import stream_url
 from voice_agent.stream_stt import AsrStreamSTT
 from voice_agent.ticks import BackgroundTicker, NullTicker, Ticker
+from voice_agent.turn_log import BargeInLog, log_cascade_turn
 
 # Never contacted: llm_node is overridden. Port 9 is discard.
 _PLACEHOLDER_LLM_URL = "http://127.0.0.1:9/v1"
@@ -245,6 +246,7 @@ class VoiceAgent(Agent):
         self._turn_id = 0
         self.language: str | None = None
         self._fillers = build_fillers(settings)
+        self._log_cascade_turn = True  # the audio agent turns it off while a fallback turn runs
 
     async def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> AsyncIterator[str | FlushSentinel]:
         self._turn_id += 1
@@ -268,6 +270,7 @@ class VoiceAgent(Agent):
         self._ticks_until_audio = False
         self._ticker.stop()  # a new turn starts quiet
         completed = False
+        first_text_s: float | None = None
         turn_tools: dict[str, bool | None] = {"preamble": None}  # None: no tool this turn
         # Ticks started by a progress line: the brain's next words hand them to
         # tts_node, which stops them when those words start sounding.
@@ -317,7 +320,8 @@ class VoiceAgent(Agent):
                     self._ticks_until_audio = True
                     self._ticker.stop_later(s.AGENT_TICKS_MAX_TAIL_S)
                     if outcome["value"] == "ok":  # an apology is not brain latency
-                        metrics.STAGE_SECONDS.labels(stage="brain_first_text").observe(time.monotonic() - started)
+                        first_text_s = time.monotonic() - started
+                        metrics.STAGE_SECONDS.labels(stage="brain_first_text").observe(first_text_s)
                 elif tool_wait["ticking"] and chunk.strip():
                     # The tool is done and the brain speaks again: tick until these
                     # words sound, as after the first words.
@@ -333,6 +337,14 @@ class VoiceAgent(Agent):
                 self._ticks_until_audio = False
                 self._ticker.stop()
         metrics.TURNS.labels(outcome=outcome["value"]).inc()
+        if self._log_cascade_turn:  # only a turn that ran to its end reaches here (a barge-in cancels it)
+            log_cascade_turn(
+                call_id=self._call_id,
+                turn_id=self._turn_id,
+                rounds=0 if turn_tools["preamble"] is None else 1,
+                first_text_s=first_text_s,
+                end="complete" if outcome["value"] == "ok" else "error",
+            )
         if turn_tools["preamble"] is not None:
             metrics.TOOL_TURNS.labels(preamble="yes" if turn_tools["preamble"] else "no").inc()
 
@@ -393,8 +405,13 @@ async def entrypoint(ctx: JobContext) -> None:
 
     voice_en, voice_pt = voice_switching(settings)
 
+    barge_log = BargeInLog(call_id)
+
     @session.on("user_input_transcribed")
     def _on_transcript(ev: Any) -> None:
+        note = getattr(agent, "note_user_transcript", None)
+        if note is not None:
+            note(ev.transcript)  # a word count for the turn log; the text itself is never logged
         if not ev.is_final:
             return
         if ev.language:
@@ -408,11 +425,17 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("agent_state_changed")
     def _on_agent_state(ev: Any) -> None:
         state["agent"] = ev.new_state
+        barge_log.agent_state(ev.new_state)
 
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
         if ev.new_state == "speaking" and state["agent"] == "speaking":
             metrics.BARGE_INS.inc()
+        barge_log.user_state(ev.new_state)
+
+    @session.on("agent_false_interruption")
+    def _on_false_interruption(ev: Any) -> None:
+        barge_log.false_interruption(bool(ev.resumed))
 
     @session.on("metrics_collected")
     def _on_metrics(ev: Any) -> None:
