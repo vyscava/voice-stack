@@ -685,7 +685,7 @@ include:
   # security-image.yml template scans one image per pipeline. audit: none
   # because the dependency audit runs on what each image ships.
   - project: gitops/ci-templates
-    ref: v1.8.0
+    ref: v1.9.0
     file: /templates/security.yml
     inputs:
       stage: security
@@ -693,6 +693,13 @@ include:
       semgrep_rules: .semgrep/rules.yml
   - local: .gitlab/ci/deploy.yml
   - local: .gitlab/ci/gpu-images.yml
+  # Repo standards gates (gitops/gitlab#28, gitops/ci-templates
+  # docs/engineering-manifesto.md). check:mr-description fails an MR
+  # pipeline unless every Default.md section is present and filled
+  # (renovate exempt).
+  - project: gitops/ci-templates
+    ref: v1.9.0
+    file: /templates/mr-description.yml
 
 # The shared security template's MR secret scan (gitleaks) and semgrep are
 # light CPU work: run them on the mini cpu runner. Overridden here per job, not
