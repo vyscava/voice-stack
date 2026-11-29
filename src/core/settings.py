@@ -313,10 +313,28 @@ class Settings(BaseSettings):
         default="",
         description="Fallback opening; {reason} and {name} are filled in. Empty = built-in line.",
     )
-    # Hosted speech models (OpenRouter): read by scripts/bench_audio.py today, and by
-    # the audio brain once it lands. Never logged.
+    # Hosted speech models (OpenRouter): read by scripts/bench_audio.py and by the
+    # audio brain. Never logged.
     AGENT_OPENROUTER_API_KEY: SecretStr = Field(
         default=SecretStr(""), description="OpenRouter API key for hosted speech models."
+    )
+    AGENT_OPENROUTER_BASE_URL: str = Field(
+        default="https://openrouter.ai/api/v1", description="OpenRouter API base URL (the key is sent there)."
+    )
+    # AGENT_BRAIN=audio: a talking model speaks, the regular brain (AGENT_BRAIN_INNER)
+    # answers whatever needs tools, memory or knowledge (voice_agent/audio_brain.py).
+    AGENT_AUDIO_MODEL: str = Field(default="openai/gpt-audio-mini", description="Talking model for AGENT_BRAIN=audio.")
+    AGENT_AUDIO_VOICE: str = Field(default="alloy", description="Voice the talking model speaks with.")
+    AGENT_AUDIO_TIMEOUT_S: float = Field(
+        default=5.0,
+        description="Wait this long for the talking model's first audio before answering with the text brain.",
+    )
+    AGENT_AUDIO_PERSONA: str = Field(
+        default="You are a friendly, helpful voice assistant on a phone call. Be warm, natural and to the point.",
+        description="Talking model persona until the inner brain has written its own (or if it cannot).",
+    )
+    AGENT_AUDIO_PERSONA_TTL_S: float = Field(
+        default=21600.0, description="Ask the inner brain for a fresh persona this often, in seconds."
     )
     # Noise suppression on the caller's audio, before VAD and STT (voice_agent/denoise.py).
     AGENT_NOISE_FILTER: str = Field(default="off", description="off | deepfilter (DeepFilterNet 3, CPU).")
@@ -332,7 +350,11 @@ class Settings(BaseSettings):
 
     # Which brain answers. openai = an OpenAI-compatible /chat/completions
     # endpoint; nats = a peer agent over NATS request/reply (text only).
-    AGENT_BRAIN: str = Field(default="openai", description="openai | nats")
+    AGENT_BRAIN: str = Field(default="openai", description="openai | nats | audio")
+    AGENT_BRAIN_INNER: str = Field(
+        default="openai",
+        description="The text brain behind AGENT_BRAIN=audio (openai | nats): it answers ask_assistant.",
+    )
     AGENT_BRAIN_TIMEOUT_S: float = Field(
         default=20.0, description="How long to wait for the first words of a reply before apologising."
     )

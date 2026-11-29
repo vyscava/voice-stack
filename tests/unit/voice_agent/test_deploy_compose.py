@@ -159,3 +159,26 @@ def test_turn_and_barge_in_settings_pass_through_with_their_defaults():
         # the compose default must parse to the setting's own default
         field = Settings.model_fields[name]
         assert field.annotation(default if field.annotation is not bool else default == "true") == field.default
+
+
+def test_audio_brain_settings_pass_through_with_the_settings_own_defaults():
+    env = _agent_environment()
+    names = (
+        "AGENT_BRAIN_INNER",
+        "AGENT_AUDIO_MODEL",
+        "AGENT_AUDIO_VOICE",
+        "AGENT_AUDIO_TIMEOUT_S",
+        "AGENT_AUDIO_PERSONA",
+        "AGENT_AUDIO_PERSONA_TTL_S",
+        "AGENT_OPENROUTER_BASE_URL",
+    )
+    for name in names:
+        assert name in Settings.model_fields, name
+        value = env[name]
+        assert value.startswith("${" + name + ":-") and value.endswith("}"), value
+        default = value[len(name) + 4 : -1]
+        field = Settings.model_fields[name]
+        assert field.annotation(default) == field.default, name
+    # every audio setting is forwarded, whatever it is called
+    audio = {n for n in Settings.model_fields if n.startswith("AGENT_AUDIO_")}
+    assert audio <= set(env)

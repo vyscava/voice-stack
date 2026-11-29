@@ -26,6 +26,7 @@ from livekit.plugins import openai, silero
 
 from core.settings import Settings, get_settings
 from voice_agent import metrics
+from voice_agent.audio_brain import check_audio_settings, inner_settings
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
 from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode
@@ -282,7 +283,10 @@ async def entrypoint(ctx: JobContext) -> None:
     call_id = ctx.room.name
     # One brain per call, closed with the call: its HTTP/NATS client is bound
     # to this call's event loop.
-    brain = build_brain(settings)
+    audio_mode = settings.AGENT_BRAIN.strip().lower() == "audio"
+    # With the talking model the regular brain is the inner one (it answers ask_assistant
+    # and writes the opening of an outbound call).
+    brain = build_brain(inner_settings(settings) if audio_mode else settings)
     ctx.add_shutdown_callback(brain.aclose)
     ticker: Ticker | None = None
     if ticks_needed(settings):
@@ -295,7 +299,14 @@ async def entrypoint(ctx: JobContext) -> None:
             volume=settings.AGENT_TICKS_VOLUME,
             interval_s=settings.AGENT_TICKS_INTERVAL_S,
         )
-    agent = VoiceAgent(brain=brain, settings=settings, call_id=call_id, ticker=ticker)
+    agent: VoiceAgent
+    if audio_mode:
+        from voice_agent.audio_agent import build_audio_agent  # imports this module
+
+        agent, close_audio = build_audio_agent(settings, brain=brain, call_id=call_id, ticker=ticker)
+        ctx.add_shutdown_callback(close_audio)
+    else:
+        agent = VoiceAgent(brain=brain, settings=settings, call_id=call_id, ticker=ticker)
     vad = await asyncio.to_thread(shared_vad)  # first load reads the model from disk
     session = build_session(settings, vad=vad)
     state = {"agent": "initializing", "voice": settings.AGENT_VOICE_EN}
@@ -367,6 +378,8 @@ def make_deepfilter(settings: Settings) -> DeepFilter:
 def worker_options(settings: Settings) -> WorkerOptions:
     stt_mode(settings)  # a typo fails at startup, not on every call
     noise_filter_mode(settings.AGENT_NOISE_FILTER)
+    if settings.AGENT_BRAIN.strip().lower() == "audio":
+        check_audio_settings(settings)  # no key or a bad inner brain fails here, not on every call
     # Threads, not processes: calls share one VAD model and one metrics registry.
     return WorkerOptions(
         entrypoint_fnc=entrypoint,
