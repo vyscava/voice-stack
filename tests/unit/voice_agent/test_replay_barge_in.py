@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import sys
@@ -27,10 +28,17 @@ def test_resample_length_and_identity():
     assert np.array_equal(rb.resample(x, 48000, 48000), x)
 
 
-def test_resample_keeps_a_ramp_linear():
-    ramp = np.linspace(0, 1, 1000, dtype=np.float32)
-    out = rb.resample(ramp, 1000, 500)
-    assert np.all(np.diff(out) > 0)
+def test_resample_low_passes_before_decimating():
+    rate = 48000
+    t = np.arange(rate) / rate
+
+    def tone(hz: float) -> np.ndarray:
+        return (0.5 * np.sin(2 * np.pi * hz * t)).astype(np.float32)
+
+    keep = rb.resample(tone(1000), rate, 16000)
+    alias = rb.resample(tone(15000), rate, 16000)  # above the output Nyquist: removed, not folded
+    assert rb.rms(keep[2000:-2000]) == pytest.approx(0.5 / 2**0.5, rel=0.05)
+    assert rb.rms(alias[2000:-2000]) < 0.05
 
 
 @pytest.mark.parametrize("kind", ["door", "dishes"])
@@ -137,9 +145,9 @@ def _fake_speak(text: str, voice: str) -> np.ndarray:
 def test_synth_set_is_deterministic_and_labelled(tmp_path):
     a = rb.synth_set(_fake_speak, "caller", "other", seed=3)
     b = rb.synth_set(_fake_speak, "caller", "other", seed=3)
-    assert [c[0] for c in a] == [c[0] for c in b]
-    assert all(np.array_equal(x[3], y[3]) for x, y in zip(a, b, strict=True))
-    labels = {c[1]: c[2] for c in a}
+    assert [c.name for c in a] == [c.name for c in b]
+    assert all(np.array_equal(x.samples, y.samples) for x, y in zip(a, b, strict=True))
+    labels = {c.label: c.expect_interrupt for c in a}
     assert labels == {"tv": False, "door": False, "dishes": False, "caller": True, "caller_over_tv": True}
     path = rb.write_synth_set(a, tmp_path)
     clips = rb.parse_manifest(path.read_text(), tmp_path)
@@ -147,5 +155,124 @@ def test_synth_set_is_deterministic_and_labelled(tmp_path):
 
 
 def test_tv_is_quieter_than_the_caller():
-    clips = {c[0]: c[3] for c in rb.synth_set(_fake_speak, "caller", "other", seed=1)}
+    clips = {c.name: c.samples for c in rb.synth_set(_fake_speak, "caller", "other", seed=1)}
     assert rb.rms(clips["tv_0"]) < rb.rms(clips["caller_0"]) * 0.5
+
+
+def test_evaluate_uses_the_gate_duration_and_reports_no_rate_without_distractors():
+    clip = {
+        "name": "c",
+        "expect_interrupt": True,
+        "duration_s": 5.0,
+        "segments": [{"start_s": 1.0, "end_s": 1.3, "gate_s": 0.85, "words": 0, "text": ""}],
+    }
+    rows = rb.evaluate([clip], rb.make_grid([0.8], [0]))
+    assert rows[0]["caught"] == 1 and rows[0]["false_per_min"] is None
+    assert "n/a" in rb.format_table(rows)
+
+
+def test_manifest_caller_start():
+    ok = json.dumps([{"path": "a.wav", "expect_interrupt": True, "caller_start_s": 1.5}])
+    assert rb.parse_manifest(ok, Path("/m"))[0].caller_start_s == 1.5
+    bad = json.dumps([{"path": "a.wav", "expect_interrupt": True, "caller_start_s": "x"}])
+    with pytest.raises(ValueError):
+        rb.parse_manifest(bad, Path("/m"))
+
+
+def test_synth_records_the_caller_start_in_the_manifest(tmp_path):
+    path = rb.write_synth_set(rb.synth_set(_fake_speak, "caller", "other", seed=3), tmp_path)
+    specs = {c.name: c for c in rb.parse_manifest(path.read_text(), tmp_path)}
+    assert specs["caller_over_tv_0"].caller_start_s == pytest.approx(1.5)
+    assert specs["caller_0"].caller_start_s is None
+
+
+def test_synth_skips_a_clip_whose_tts_fails(capsys):
+    def flaky(text: str, voice: str) -> np.ndarray:
+        if text == rb.CALLER_PHRASES[0] and voice == "caller":
+            raise RuntimeError("tts down")
+        return _fake_speak(text, voice)
+
+    names = [c.name for c in rb.synth_set(flaky, "caller", "other", seed=3)]
+    assert "caller_0" not in names and "caller_over_tv_0" not in names
+    assert "caller_1" in names and "tv_0" in names and "door_0" in names
+    assert "tts down" in capsys.readouterr().err
+
+
+class _FakeStream:
+    """Plays a script of VAD events once input ends."""
+
+    def __init__(self, events):
+        self._events = events
+
+    def push_frame(self, frame):
+        pass
+
+    def end_input(self):
+        pass
+
+    async def aclose(self):
+        pass
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for ev in self._events:
+            yield ev
+
+
+def test_detect_speech_gate_includes_trailing_silence():
+    from livekit.agents import vad as vad_api
+
+    t = vad_api.VADEventType
+
+    def ev(kind, ts, speech=0.0, silence=0.0):
+        return vad_api.VADEvent(
+            type=kind, samples_index=0, timestamp=ts, speech_duration=speech, silence_duration=silence
+        )
+
+    events = [
+        ev(t.START_OF_SPEECH, 1.1, speech=0.1),
+        ev(t.INFERENCE_DONE, 1.2, speech=0.2),
+        ev(t.INFERENCE_DONE, 1.3, speech=0.3),
+        # silence keeps the running speech duration growing until END
+        *[ev(t.INFERENCE_DONE, 1.3 + 0.032 * k, speech=0.3 + 0.032 * k) for k in range(1, 18)],
+        ev(t.END_OF_SPEECH, 1.9, speech=0.3, silence=0.57),
+    ]
+
+    class FakeVad:
+        def stream(self):
+            return _FakeStream(events)
+
+    [(start, end, gate)] = asyncio.run(rb.detect_speech(FakeVad(), np.zeros(32000, dtype=np.float32)))
+    assert start == pytest.approx(1.0)
+    assert end == pytest.approx(1.33)
+    assert gate == pytest.approx(0.3 + 0.032 * 17)
+    assert gate - (end - start) > 0.5
+
+
+def test_segment_words_use_the_livekit_tokenizer(tmp_path):
+    from livekit.agents import vad as vad_api
+
+    t = vad_api.VADEventType
+    events = [
+        vad_api.VADEvent(
+            type=t.START_OF_SPEECH, samples_index=0, timestamp=0.6, speech_duration=0.1, silence_duration=0
+        ),
+        vad_api.VADEvent(
+            type=t.END_OF_SPEECH, samples_index=0, timestamp=1.2, speech_duration=0.5, silence_duration=0.1
+        ),
+    ]
+
+    class FakeVad:
+        def stream(self):
+            return _FakeStream(events)
+
+    path = tmp_path / "c.wav"
+    path.write_bytes(rb.encode_wav(np.zeros(16000, dtype=np.float32), 16000))
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"text": "wait, stop - hold on"}))
+    with httpx.Client(transport=transport) as client:
+        out = rb.replay_clip(rb.ClipSpec(path, True, "caller"), FakeVad(), client, "http://x", "m", None)
+    assert "error" not in out
+    assert out["segments"][0]["words"] == 4
+    assert out["segments"][0]["gate_s"] >= out["segments"][0]["end_s"] - out["segments"][0]["start_s"]

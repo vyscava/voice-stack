@@ -28,7 +28,16 @@ reachable, e.g. on the host that runs them, from the repo root::
     # optional noise filter first (Linux only, needs the DeepFilterNet LADSPA library)
     python scripts/replay_barge_in.py --manifest clips.json --denoise-lib /path/libdeep_filter_ladspa.so
 
-A manifest is a JSON list of ``{"path": "a.wav", "expect_interrupt": false, "label": "tv"}``;
+The gate model mirrors production: ``min_duration`` is judged on the VAD's running
+speech duration, which includes the trailing silence up to end-of-speech, and
+``min_words`` on the words accumulated across the whole clip, which is treated as
+one turn in which the agent is speaking (words are counted with LiveKit's own
+``split_words``). A clip that must not interrupt scores at most one false
+interrupt. See ``voice_agent.barge_in`` for what the model does not cover.
+
+A manifest is a JSON list of ``{"path": "a.wav", "expect_interrupt": false, "label": "tv"}``,
+plus an optional ``"caller_start_s"`` for a caller who cuts in over background speech
+(the clip counts as caught only if the caller's own speech passes the gate);
 relative paths resolve against the manifest's directory. A clip that fails is
 recorded with its error and left out of the scores; the run continues.
 """
@@ -48,6 +57,8 @@ from typing import Any
 
 import httpx
 import numpy as np
+from livekit import rtc
+from livekit.agents.tokenize.basic import split_words
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -107,12 +118,20 @@ def encode_wav(samples: np.ndarray, rate: int) -> bytes:
 
 
 def resample(x: np.ndarray, src: int, dst: int) -> np.ndarray:
-    """Linear-interpolation resample; the output has round(len * dst / src) samples."""
+    """Resample with LiveKit's resampler (low-pass before decimating); exactly round(len * dst / src) samples."""
+    n = int(round(len(x) * dst / src))
     if src == dst or len(x) == 0:
         return x.astype(np.float32, copy=True)
-    n = int(round(len(x) * dst / src))
-    positions = np.arange(n) * (src / dst)
-    return np.interp(positions, np.arange(len(x)), x).astype(np.float32)
+    resampler = rtc.AudioResampler(src, dst, quality=rtc.AudioResamplerQuality.HIGH)
+    pcm = (np.clip(x, -1.0, 1.0) * 32767.0).astype(np.int16)
+    step = src // 100  # 10 ms
+    frames = []
+    for i in range(0, len(pcm), step):
+        chunk = pcm[i : i + step]
+        frames.extend(resampler.push(rtc.AudioFrame(chunk.tobytes(), src, 1, len(chunk))))
+    frames.extend(resampler.flush())
+    out = np.concatenate([np.frombuffer(f.data, dtype=np.int16) for f in frames]).astype(np.float32) / 32767.0
+    return np.pad(out, (0, max(0, n - len(out))))[:n]
 
 
 def denoise(x16: np.ndarray, library: str, attenuation_limit_db: float = 100.0) -> np.ndarray:
@@ -196,6 +215,7 @@ class ClipSpec:
     path: Path
     expect_interrupt: bool
     label: str
+    caller_start_s: float | None = None
 
     @property
     def name(self) -> str:
@@ -211,9 +231,15 @@ def parse_manifest(text: str, base_dir: Path) -> list[ClipSpec]:
         if not isinstance(item, dict) or "path" not in item or not isinstance(item.get("expect_interrupt"), bool):
             raise ValueError(f"manifest entry {i} needs a 'path' and a boolean 'expect_interrupt'")
         path = Path(item["path"])
+        start = item.get("caller_start_s")
+        if start is not None and (isinstance(start, bool) or not isinstance(start, int | float)):
+            raise ValueError(f"manifest entry {i}: 'caller_start_s' must be a number")
         clips.append(
             ClipSpec(
-                path if path.is_absolute() else base_dir / path, item["expect_interrupt"], str(item.get("label", ""))
+                path if path.is_absolute() else base_dir / path,
+                item["expect_interrupt"],
+                str(item.get("label", "")),
+                None if start is None else float(start),
             )
         )
     return clips
@@ -223,8 +249,6 @@ def parse_manifest(text: str, base_dir: Path) -> list[ClipSpec]:
 
 
 def _frames(x16: np.ndarray):
-    from livekit import rtc
-
     n = int(FRAME_S * VAD_RATE)
     pcm = (np.clip(x16, -1.0, 1.0) * 32767.0).astype(np.int16)
     for i in range(0, len(pcm), n):
@@ -232,23 +256,35 @@ def _frames(x16: np.ndarray):
         yield rtc.AudioFrame(data=chunk.tobytes(), sample_rate=VAD_RATE, num_channels=1, samples_per_channel=len(chunk))
 
 
-async def detect_speech(vad: Any, x16: np.ndarray) -> list[tuple[float, float]]:
-    """Speech spans (start_s, end_s) from the Silero plugin's offline stream."""
+async def detect_speech(vad: Any, x16: np.ndarray) -> list[tuple[float, float, float]]:
+    """Speech spans (start_s, end_s, gate_s) from the Silero plugin's offline stream.
+
+    ``start_s``/``end_s`` are the trimmed span. ``gate_s`` is the largest running
+    speech duration the VAD reported on its inference events during the segment:
+    the figure the agent compares with ``min_duration``, which includes the
+    trailing silence before end-of-speech.
+    """
     from livekit.agents import vad as vad_api
 
     padded = np.concatenate([x16, np.zeros(int(TAIL_S * VAD_RATE), dtype=np.float32)])
-    spans: list[tuple[float, float]] = []
+    spans: list[tuple[float, float, float]] = []
 
     async def collect(stream: Any) -> None:
         start: float | None = None
+        peak = 0.0
         async for ev in stream:
             if ev.type == vad_api.VADEventType.START_OF_SPEECH:
                 start = max(0.0, ev.timestamp - ev.speech_duration)
+                peak = ev.speech_duration
+            elif ev.type == vad_api.VADEventType.INFERENCE_DONE and start is not None:
+                peak = max(peak, ev.speech_duration)
             elif ev.type == vad_api.VADEventType.END_OF_SPEECH and start is not None:
-                spans.append((start, max(start, ev.timestamp - ev.silence_duration)))
+                end = max(start, ev.timestamp - ev.silence_duration)
+                spans.append((start, end, max(peak, end - start)))
                 start = None
         if start is not None:
-            spans.append((start, len(x16) / VAD_RATE))
+            end = len(x16) / VAD_RATE
+            spans.append((start, end, max(peak, end - start)))
 
     stream = vad.stream()
     reader = asyncio.create_task(collect(stream))
@@ -271,6 +307,8 @@ def replay_clip(
 ) -> dict:
     """Decode, optionally denoise, find speech and transcribe each segment. Never raises."""
     out: dict = {"name": spec.name, "label": spec.label, "expect_interrupt": spec.expect_interrupt}
+    if spec.caller_start_s is not None:
+        out["caller_start_s"] = spec.caller_start_s
     try:
         x, rate = decode_wav(spec.path.read_bytes())
         x16 = resample(x, rate, VAD_RATE)
@@ -278,11 +316,12 @@ def replay_clip(
             x16 = denoise(x16, denoise_lib)
         out["duration_s"] = len(x16) / VAD_RATE
         segments = []
-        for start, end in asyncio.run(detect_speech(vad, x16)):
+        for start, end, gate in asyncio.run(detect_speech(vad, x16)):
             a = max(0, int((start - ASR_PAD_S) * VAD_RATE))
             b = min(len(x16), int((end + ASR_PAD_S) * VAD_RATE))
             text = transcribe(client, asr_url, asr_model, encode_wav(x16[a:b], VAD_RATE))
-            segments.append({"start_s": start, "end_s": end, "words": len(text.split()), "text": text})
+            words = len(split_words(text, split_character=True))
+            segments.append({"start_s": start, "end_s": end, "gate_s": gate, "words": words, "text": text})
         out["segments"] = segments
     except Exception as exc:
         out["error"] = f"{type(exc).__name__}: {exc}"
@@ -295,13 +334,20 @@ def replay_clip(
 def evaluate(clips: list[dict], grid: list[GateConfig]) -> list[dict]:
     ok = [c for c in clips if "error" not in c]
     results = [
-        (c["name"], c["expect_interrupt"], [Segment(s["start_s"], s["end_s"], s["words"]) for s in c["segments"]])
+        (
+            c["name"],
+            c["expect_interrupt"],
+            [Segment(s["start_s"], s["end_s"], s["words"], s.get("gate_s")) for s in c["segments"]],
+        )
         for c in ok
     ]
+    starts = {c["name"]: c["caller_start_s"] for c in ok if "caller_start_s" in c}
     minutes = sum(c["duration_s"] for c in ok if not c["expect_interrupt"]) / 60.0
+    if minutes <= 0:
+        print("warning: no distractor clips were replayed; false/min is not available", file=sys.stderr)
     rows = []
     for cfg in grid:
-        row = score(results, cfg, minutes)
+        row = score(results, cfg, minutes, starts)
         rows.append({"min_duration_s": cfg.min_duration_s, "min_words": cfg.min_words, **row})
     return rows
 
@@ -313,7 +359,8 @@ def make_grid(durations: list[float], words: list[int]) -> list[GateConfig]:
 def format_table(rows: list[dict]) -> str:
     lines = [f"{'min_duration_s':>14} {'min_words':>9} {'false/min':>10} {'false':>6} {'missed':>7} {'caught':>7}"]
     lines.extend(
-        f"{r['min_duration_s']:>14.2f} {r['min_words']:>9d} {r['false_per_min']:>10.2f} "
+        f"{r['min_duration_s']:>14.2f} {r['min_words']:>9d} "
+        f"{'n/a' if r['false_per_min'] is None else format(r['false_per_min'], '.2f'):>10} "
         f"{r['false_interrupts']:>6d} {r['missed']:>7d} {r['caught']:>7d}"
         for r in rows
     )
@@ -323,16 +370,26 @@ def format_table(rows: list[dict]) -> str:
 # ------------------------------------------------------------------- synthesis
 
 
+@dataclass(frozen=True)
+class SynthClip:
+    name: str
+    label: str
+    expect_interrupt: bool
+    samples: np.ndarray
+    caller_start_s: float | None = None
+
+
 def synth_set(
     speak: Callable[[str, str], np.ndarray],
     caller_voice: str,
     distractor_voice: str,
     seed: int,
-) -> list[tuple[str, str, bool, np.ndarray]]:
-    """Build the synthetic clips as (name, label, expect_interrupt, 16 kHz samples).
+) -> list[SynthClip]:
+    """Build the synthetic clips (16 kHz samples).
 
     ``speak(text, voice)`` returns 16 kHz mono speech. Deterministic for a given
-    ``seed`` and deterministic ``speak``.
+    ``seed`` and deterministic ``speak``. A clip whose speech cannot be produced
+    is reported on stderr and skipped; the others are still built.
     """
     rng = np.random.default_rng(seed)
     pad = int(0.5 * VAD_RATE)
@@ -346,37 +403,56 @@ def synth_set(
         return lowpass(scale_to_rms(x, CALLER_RMS * tv_gain), VAD_RATE, TV_CUTOFF_HZ)
 
     def frame(signal: np.ndarray) -> np.ndarray:
-        n = len(signal) + 2 * pad
-        base = room_noise(n, rng)
+        base = room_noise(len(signal) + 2 * pad, rng)
         base[pad : pad + len(signal)] += signal
         return base
 
-    clips: list[tuple[str, str, bool, np.ndarray]] = []
+    clips: list[SynthClip] = []
+
+    def add(name: str, label: str, expect: bool, build: Callable[[], np.ndarray], caller_start: float | None = None):
+        try:
+            clips.append(SynthClip(name, label, expect, build(), caller_start))
+        except Exception as exc:
+            print(f"skipping synthetic clip {name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+
     for i in range(4):
         pick = [TV_SENTENCES[(i + j) % len(TV_SENTENCES)] for j in range(1 + i % 3)]
-        clips.append((f"tv_{i}", "tv", False, frame(tv(pick))))
+        add(f"tv_{i}", "tv", False, lambda pick=pick: frame(tv(pick)))
     for kind in ("door", "dishes"):
         for i, peak in enumerate((0.1, 0.3, 0.6)):
-            clips.append((f"{kind}_{i}", kind, False, frame(synth_transient(kind, peak, rng))))
+            add(f"{kind}_{i}", kind, False, lambda kind=kind, peak=peak: frame(synth_transient(kind, peak, rng)))
     for i, phrase in enumerate(CALLER_PHRASES):
-        clips.append((f"caller_{i}", "caller", True, frame(caller(phrase))))
-    for i, phrase in enumerate(CALLER_PHRASES):
+        add(f"caller_{i}", "caller", True, lambda phrase=phrase: frame(caller(phrase)))
+    lead = int(1.0 * VAD_RATE)  # the TV is already on when the caller cuts in
+
+    def over_tv(i: int, phrase: str) -> np.ndarray:
         background = tv([TV_SENTENCES[i], TV_SENTENCES[i + 1]])
         voice = caller(phrase)
-        lead = int(1.0 * VAD_RATE)  # the TV is already on when the caller cuts in
         mix = np.zeros(max(len(background), lead + len(voice)), dtype=np.float32)
         mix[: len(background)] += background
         mix[lead : lead + len(voice)] += voice
-        clips.append((f"caller_over_tv_{i}", "caller_over_tv", True, frame(mix)))
+        return frame(mix)
+
+    for i, phrase in enumerate(CALLER_PHRASES):
+        add(
+            f"caller_over_tv_{i}",
+            "caller_over_tv",
+            True,
+            lambda i=i, phrase=phrase: over_tv(i, phrase),
+            (pad + lead) / VAD_RATE,
+        )
     return clips
 
 
-def write_synth_set(clips: list[tuple[str, str, bool, np.ndarray]], out_dir: Path) -> Path:
+def write_synth_set(clips: list[SynthClip], out_dir: Path) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = []
-    for name, label, expect, samples in clips:
-        (out_dir / f"{name}.wav").write_bytes(encode_wav(samples, VAD_RATE))
-        manifest.append({"path": f"{name}.wav", "expect_interrupt": expect, "label": label})
+    for clip in clips:
+        (out_dir / f"{clip.name}.wav").write_bytes(encode_wav(clip.samples, VAD_RATE))
+        entry: dict = {"path": f"{clip.name}.wav", "expect_interrupt": clip.expect_interrupt, "label": clip.label}
+        if clip.caller_start_s is not None:
+            entry["caller_start_s"] = clip.caller_start_s
+        manifest.append(entry)
     path = out_dir / "manifest.json"
     path.write_text(json.dumps(manifest, indent=2) + "\n")
     return path
