@@ -314,26 +314,32 @@ class AudioVoiceAgent(VoiceAgent):
             ask_inner(self._ask_brain, question, call_id=self._call_id, turn_id=turn.number, language=lang)
         )
         first = s.AGENT_ACK_AFTER_S if s.AGENT_ACK_AFTER_S > 0 else s.AGENT_FILLER_AFTER_S
-        stages: list[tuple[float, Callable[[], Any]]] = []
+        every = s.AGENT_AUDIO_PROGRESS_EVERY_S
+        timeout = s.AGENT_AUDIO_ASK_TIMEOUT_S  # not AGENT_BRAIN_TIMEOUT_S: a crew request outlasts a chat reply
+        # (when, line, repeats): the think line, a progress line, then progress lines every ``every`` seconds
+        stages: list[tuple[float, Callable[[], Any], bool]] = []
         if first > 0:
-            stages.append((first, lambda: self._fillers.think(lang)))
+            stages.append((first, lambda: self._fillers.think(lang), False))
             if s.AGENT_PROGRESS_AFTER_S > 0:
-                stages.append((first + s.AGENT_PROGRESS_AFTER_S, lambda: self._fillers.progress(lang)))
+                stages.append((first + s.AGENT_PROGRESS_AFTER_S, lambda: self._fillers.progress(lang), every > 0))
         loop = asyncio.get_running_loop()
         started = loop.time()
         try:
             while True:
-                timed_out = not stages or stages[0][0] >= s.AGENT_BRAIN_TIMEOUT_S
-                limit = s.AGENT_BRAIN_TIMEOUT_S if timed_out else stages[0][0]
+                timed_out = not stages or stages[0][0] >= timeout
+                limit = timeout if timed_out else stages[0][0]
                 done, _ = await asyncio.wait({task}, timeout=max(0.0, started + limit - loop.time()))
-                if done:
+                if done:  # the answer is here: no further line is queued
                     turn.result = task.result() or "I have no answer for that."
                     turn.answer = turn.result
                     return
                 if timed_out:
                     metrics.BRAIN_FAILURES.labels(kind="timeout").inc()
                     raise TimeoutError
-                line = stages.pop(0)[1]()
+                at, pick, repeats = stages.pop(0)
+                if repeats:  # the progress line again, a rotated phrase, a while later
+                    stages.append((at + every, pick, True))
+                line = pick()
                 if line:
                     metrics.FILLERS.labels(kind=line.kind).inc()
                     channel.put("tts", str(line) + " ")

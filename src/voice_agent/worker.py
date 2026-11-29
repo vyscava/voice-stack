@@ -34,6 +34,7 @@ from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
 from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode, start_filter_build
 from voice_agent.fallback_stt import FallbackBatchSTT
 from voice_agent.fillers import Filler, FillerPicker, parse_phrases
+from voice_agent.hosted_stt import HostedSTT, parse_keyterms
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
 from voice_agent.policy import guarded, preemptive_generation_allowed, voice_for_language, with_fillers, with_progress
 from voice_agent.stream_audio import stream_url
@@ -147,12 +148,12 @@ def _hosted_key(settings: Settings) -> str:
     return key
 
 
-def _hosted_stt(settings: Settings) -> openai.STT:
-    return openai.STT(
-        base_url=settings.AGENT_OPENROUTER_BASE_URL.rstrip("/"),
+def _hosted_stt(settings: Settings) -> HostedSTT:
+    return HostedSTT(
+        base_url=settings.AGENT_OPENROUTER_BASE_URL,
         api_key=_hosted_key(settings),
         model=settings.AGENT_STT_MODEL,
-        detect_language=True,
+        keyterms=parse_keyterms(settings.AGENT_STT_KEYTERMS),
     )
 
 
@@ -466,7 +467,12 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.warning("noise filter off: the session has no audio input")
             metrics.NOISE_FILTER_FAILURES.labels(reason="no_input").inc()
         else:
-            denoised = DenoisedAudioInput(source, make_filter, prebuilt=prebuilt)
+            denoised = DenoisedAudioInput(
+                source,
+                make_filter,
+                prebuilt=prebuilt,
+                input_gain_db=settings.AGENT_NOISE_FILTER_INPUT_GAIN_DB,
+            )
             session.input.audio = denoised
 
             async def _close_filter() -> None:
