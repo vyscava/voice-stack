@@ -57,6 +57,15 @@ services:
       AGENT_CALL_OPENING_FALLBACK: ${AGENT_CALL_OPENING_FALLBACK:-}
       AGENT_CALL_CALLER_NAME: ${AGENT_CALL_CALLER_NAME:-}
       AGENT_OPENROUTER_API_KEY: ${AGENT_OPENROUTER_API_KEY:-}
+      AGENT_OPENROUTER_BASE_URL: ${AGENT_OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}
+      # AGENT_BRAIN=audio only: the talking model, its voice, how long to wait for its
+      # first audio before the text brain answers, and its persona (the inner brain
+      # writes one itself; this is the default until then).
+      AGENT_AUDIO_MODEL: ${AGENT_AUDIO_MODEL:-openai/gpt-audio-mini}
+      AGENT_AUDIO_VOICE: ${AGENT_AUDIO_VOICE:-alloy}
+      AGENT_AUDIO_TIMEOUT_S: ${AGENT_AUDIO_TIMEOUT_S:-5.0}
+      AGENT_AUDIO_PERSONA: ${AGENT_AUDIO_PERSONA:-You are a friendly, helpful voice assistant on a phone call. Be warm, natural and to the point.}
+      AGENT_AUDIO_PERSONA_TTL_S: ${AGENT_AUDIO_PERSONA_TTL_S:-21600}
       AGENT_NOISE_FILTER: ${AGENT_NOISE_FILTER:-off}
       AGENT_NOISE_FILTER_ATTENUATION_DB: ${AGENT_NOISE_FILTER_ATTENUATION_DB:-100}
       # Turn taking and barge-in gating (defaults are the settings' own).
@@ -69,6 +78,8 @@ services:
       AGENT_FALSE_INTERRUPTION_TIMEOUT_S: ${AGENT_FALSE_INTERRUPTION_TIMEOUT_S:-2.0}
 
       AGENT_BRAIN: ${AGENT_BRAIN:?set by the deployer}
+      # The text brain behind AGENT_BRAIN=audio (ignored by the other brains).
+      AGENT_BRAIN_INNER: ${AGENT_BRAIN_INNER:-openai}
       # A tool-using agent brain can take 20 s before its first words.
       AGENT_BRAIN_TIMEOUT_S: ${AGENT_BRAIN_TIMEOUT_S:-45}
       # The deployed brain says its own short line before a tool ("Let me check

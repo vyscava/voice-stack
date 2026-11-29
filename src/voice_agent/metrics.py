@@ -67,6 +67,14 @@ for _reason in ("timeout", "error"):
     STT_PRIMARY_FALLBACKS.labels(reason=_reason)
 for _service in ("primary", "fallback"):
     STT_REQUESTS.labels(service=_service)
+AUDIO_TURNS = Counter(
+    "voice_agent_audio_turns_total",
+    "Turns of AGENT_BRAIN=audio, by outcome: audio (the model spoke), tool (it asked the inner brain first), "
+    "fallback (answered by the text brain), error (failed after audio began, or the inner brain failed).",
+    ["outcome"],
+)
+for _outcome in ("audio", "tool", "fallback", "error"):
+    AUDIO_TURNS.labels(outcome=_outcome)
 TOOL_TURNS = Counter(
     "voice_agent_tool_turns_total",
     "Turns where the brain ran a tool, by whether it spoke before the first tool (preamble yes/no).",
