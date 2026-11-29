@@ -53,6 +53,7 @@ async def test_an_inner_brain_slower_than_the_ask_timeout_gets_the_apology():
         Inner(delay=5),
         AGENT_BRAIN_TIMEOUT_S=60,
         AGENT_AUDIO_ASK_TIMEOUT_S=0.1,
+        AGENT_AUDIO_ASK_BACKGROUND_S=0,  # no background: the timeout is the apology
         AGENT_ACK_AFTER_S=0,
     )
     assert await run(agent) == ["Sorry!"]
@@ -429,6 +430,7 @@ async def test_a_nats_ask_gets_the_ask_timeout_and_a_long_reply_is_spoken():
         AGENT_BRAIN_INNER="nats",
         AGENT_BRAIN_TIMEOUT_S=12,
         AGENT_AUDIO_ASK_TIMEOUT_S=45,
+        AGENT_AUDIO_ASK_BACKGROUND_S=0,
         AGENT_ACK_AFTER_S=0,
         AGENT_MSG_APOLOGY="Sorry!",
     )

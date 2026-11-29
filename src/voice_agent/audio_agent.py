@@ -58,6 +58,22 @@ MAX_TOOL_ROUNDS = 2
 MAX_QUESTION_CHARS = 2000
 ASK_TIMEOUT_MARGIN_S = 5.0
 MAX_PROGRESS_REPEATS = 5
+DELIVERY_IDLE_WAIT_S = 15.0  # a late answer waits at most this long for the line to go quiet
+LATE_ID = "late_answer_{n}"
+
+# Tool results the talking model reads (never spoken as they are): it says the gist in its own voice.
+PENDING_RESULT = (
+    "This is taking longer than usual. The request is still running in the background and its answer will "
+    "come back to you on its own as soon as it is ready. Tell the caller that in one short sentence (say who "
+    "is working on it if you know), and do not call ask_assistant again for it."
+)
+REPEAT_RESULT = (
+    'The earlier request is still running ("{question}"); its answer will come back to you on its own as soon '
+    "as it is ready, and a new request would only wait behind it. Tell the caller that in one short sentence; "
+    "do not call ask_assistant again until that answer is back."
+)
+LATE_ANSWER = "The answer to the earlier request arrived just now. Tell the caller. Answer: {answer}"
+LATE_FAILURE = "The earlier request ended without an answer ({why}). Tell the caller briefly that it did not work."
 
 
 class _Fallback(Exception):
@@ -66,6 +82,15 @@ class _Fallback(Exception):
     def __init__(self, answer: str | None = None) -> None:
         super().__init__("audio turn failed before audio")
         self.answer = answer
+
+
+class _Background:
+    """An ask that outlasted the ask timeout: the inner request keeps running, its answer is told later."""
+
+    def __init__(self, question: str, task: asyncio.Future[str]) -> None:
+        self.question = question
+        self.task = task
+        self.watcher: asyncio.Task[None] | None = None
 
 
 class _Turn:
@@ -80,6 +105,7 @@ class _Turn:
         self.ask_ok = True  # the last ask_assistant got an answer
         self.failed = False  # ended with an apology or an error after audio began
         self.held: list[str] = []  # transcript not yet released: it is shown only once audio exists
+        self.late: list[tuple[str, str]] = []  # late answers this turn tells (a tool round the model reads)
         self.stats: Any = None  # TurnStats, set by llm_node
 
 
@@ -106,6 +132,11 @@ class AudioVoiceAgent(VoiceAgent):
         self._fixed_lines = set(clip_lines(self._settings))
         self._ask_brain = ask_brain or self._brain  # answers ask_assistant (its own token cap)
         self._failures = 0
+        self._background: _Background | None = None  # at most one: Hermes runs one request per session at a time
+        self._late: list[tuple[str, str]] = []  # (question, tool result) waiting to be told by an audio turn
+        self._late_count = 0
+        self._delivery: asyncio.Task[None] | None = None
+        self._closed = False
         self._channels: deque[TurnChannel] = deque()
         self._words = (0.0, 0)  # (when, word count) of the latest user transcript: never the text
 
@@ -142,6 +173,7 @@ class AudioVoiceAgent(VoiceAgent):
         )
         stats.user_words = self._user_words_since
         history = history_from_chat_items(chat_ctx.items, strip_prefixes=self._fillers.phrases())
+        turn.late = list(self._late)  # told by this turn; dropped from self._late once its audio starts
         completed = False
         fallback: _Fallback | None = None
         try:
@@ -194,6 +226,25 @@ class AudioVoiceAgent(VoiceAgent):
         finally:
             self._log_cascade_turn = True
 
+    def _late_messages(self, late: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Late answers as the tool round they finish: the model reads them as its own ask's result."""
+        messages: list[dict[str, Any]] = []
+        for question, result in late:
+            self._late_count += 1
+            call_id = LATE_ID.format(n=self._late_count)
+            arguments = json.dumps({"question": question})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": call_id, "type": "function", "function": {"name": ASK_TOOL_NAME, "arguments": arguments}}
+                    ],
+                }
+            )
+            messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+        return messages
+
     def _messages(self, history: list[Turn]) -> list[dict[str, Any]]:
         return [{"role": "system", "content": self._persona.prompt()}] + [
             {"role": t.role, "content": t.text} for t in history
@@ -201,7 +252,7 @@ class AudioVoiceAgent(VoiceAgent):
 
     async def _run(self, history: list[Turn], channel: TurnChannel, turn: _Turn) -> AsyncGenerator[str, None]:
         """Yield the transcript while queueing the audio. Raises ``_Fallback`` when a round has no audio."""
-        messages = self._messages(history)
+        messages = self._messages(history) + self._late_messages(turn.late)
         for round_ in range(MAX_TOOL_ROUNDS + 1):
             calls: list[ToolCall] = []
             round_audio = False  # audio per ROUND: a preamble before a tool says nothing about the answer
@@ -261,6 +312,8 @@ class AudioVoiceAgent(VoiceAgent):
     def _release(self, turn: _Turn) -> list[str]:
         """A round's first audio: the held transcript is released (a space if there is none, so
         LiveKit still starts the tts_node) and the turn's first-audio latency recorded."""
+        if turn.late:  # the caller is hearing them now: no later turn tells them again
+            self._late = [item for item in self._late if item not in turn.late]
         if not turn.spoke:
             turn.spoke = True
             metrics.STAGE_SECONDS.labels(stage="audio_first_audio").observe(time.monotonic() - turn.started)
@@ -301,6 +354,10 @@ class AudioVoiceAgent(VoiceAgent):
         if not question:
             turn.result = "No question was given."
             return
+        if self._background is not None:  # one at a time: a second request would queue behind the first
+            metrics.BACKGROUND_ASKS.labels(outcome="repeat").inc()
+            turn.result = REPEAT_RESULT.format(question=self._background.question[:200])
+            return
         async with contextlib.aclosing(self._ask(question[:MAX_QUESTION_CHARS], channel, turn)) as lines:
             async for line in lines:
                 yield line
@@ -327,6 +384,7 @@ class AudioVoiceAgent(VoiceAgent):
                 stages.append((first + s.AGENT_PROGRESS_AFTER_S, lambda: self._fillers.progress(lang), True))
         loop = asyncio.get_running_loop()
         started = loop.time()
+        detached = False
         try:
             while True:
                 timed_out = not stages or stages[0][0] >= timeout
@@ -337,6 +395,13 @@ class AudioVoiceAgent(VoiceAgent):
                     turn.answer = turn.result
                     return
                 if timed_out:
+                    if self._can_background():
+                        # Not abandoned: the request goes on (the inner brain may be waiting on a crew agent)
+                        # and its answer is told later. No further line is said for this ask.
+                        detached = True
+                        self._start_background(question, task, started + s.AGENT_AUDIO_ASK_BACKGROUND_S)
+                        turn.result = PENDING_RESULT
+                        return
                     metrics.BRAIN_FAILURES.labels(kind="timeout").inc()
                     raise TimeoutError
                 at, pick, is_progress = stages.pop(0)
@@ -366,9 +431,77 @@ class AudioVoiceAgent(VoiceAgent):
             channel.put("tts", text)
             yield text
         finally:
+            if not detached:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    # ---- background asks -----------------------------------------------------------------
+
+    def _can_background(self) -> bool:
+        s = self._settings
+        return not self._closed and s.AGENT_AUDIO_ASK_BACKGROUND_S > s.AGENT_AUDIO_ASK_TIMEOUT_S
+
+    def _start_background(self, question: str, task: asyncio.Future[str], deadline: float) -> None:
+        metrics.BACKGROUND_ASKS.labels(outcome="started").inc()
+        background = self._background = _Background(question, task)
+        background.watcher = asyncio.ensure_future(self._watch(background, deadline))
+
+    async def _watch(self, background: _Background, deadline: float) -> None:
+        """Wait for a background ask, then queue its answer (or why there is none) and get it told."""
+        loop = asyncio.get_running_loop()
+        task = background.task
+        outcome, result = "answered", ""
+        try:
+            done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - loop.time()))
+            if not done:
+                outcome, result = "expired", LATE_FAILURE.format(why="it took too long")
+            elif task.exception() is not None:
+                logger.warning(f"ask_assistant: the background request failed: {type(task.exception()).__name__}")
+                outcome, result = "failed", LATE_FAILURE.format(why="the assistant hit an error")
+            else:
+                result = LATE_ANSWER.format(answer=task.result() or "I have no answer for that.")
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if self._background is background:
+                self._background = None
+            metrics.BACKGROUND_ASKS.labels(outcome=outcome).inc()
+        if self._closed:
+            return
+        self._late.append((background.question, result))
+        if self._delivery is None or self._delivery.done():
+            self._delivery = asyncio.ensure_future(self._deliver())
+
+    async def _deliver(self) -> None:
+        """Start an audio turn for the late answers once the caller and the agent are quiet."""
+        try:
+            session = self.session
+        except RuntimeError:  # the agent is no longer running: the call is over
+            return
+        loop = asyncio.get_running_loop()
+        until = loop.time() + DELIVERY_IDLE_WAIT_S
+        while loop.time() < until and (
+            session.user_state == "speaking" or session.agent_state in ("speaking", "thinking")
+        ):
+            await asyncio.sleep(0.25)
+        # After the wait the reply is started anyway: LiveKit queues it behind the speech in progress.
+        if self._late and not self._closed:  # a turn that started meanwhile may have told them already
+            with contextlib.suppress(RuntimeError):  # the session closed during the wait
+                session.generate_reply()
+
+    async def aclose(self) -> None:
+        """The call is over: a background ask and a pending delivery stop here."""
+        self._closed = True
+        tasks = [t for t in (self._delivery, self._background.watcher if self._background else None) if t]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._late.clear()
 
     # ---- tts_node: play the queue -------------------------------------------------------
 
@@ -459,10 +592,12 @@ def build_audio_agent(
     with_cap = getattr(brain, "with_max_tokens", None)
     ask_brain = with_cap(settings.AGENT_AUDIO_ASK_MAX_TOKENS) if with_cap is not None else brain
     # A NATS brain times its own request out after AGENT_BRAIN_TIMEOUT_S: the ask gets the ask timeout (plus
-    # a margin, so _ask's own deadline, with its metric and apology, is the one that fires).
+    # a margin, so _ask's own deadline, with its metric and apology, is the one that fires); with the
+    # background on, the background deadline is the longest an ask's request may run.
     with_timeout = getattr(brain, "with_timeout", None)
     if with_timeout is not None:
-        ask_brain = with_timeout(settings.AGENT_AUDIO_ASK_TIMEOUT_S + ASK_TIMEOUT_MARGIN_S)
+        longest = max(settings.AGENT_AUDIO_ASK_TIMEOUT_S, settings.AGENT_AUDIO_ASK_BACKGROUND_S)
+        ask_brain = with_timeout(longest + ASK_TIMEOUT_MARGIN_S)
     agent = AudioVoiceAgent(
         audio=audio,
         persona=shared_persona(settings),
@@ -473,4 +608,11 @@ def build_audio_agent(
         call_id=call_id,
         ticker=ticker,
     )
-    return agent, audio.aclose
+
+    async def close() -> None:
+        try:
+            await agent.aclose()
+        finally:
+            await audio.aclose()
+
+    return agent, close

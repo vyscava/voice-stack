@@ -335,6 +335,14 @@ class Settings(BaseSettings):
         default=45.0,
         description="How long ask_assistant waits for the inner brain (AGENT_BRAIN_TIMEOUT_S bounds normal turns).",
     )
+    AGENT_AUDIO_ASK_BACKGROUND_S: float = Field(
+        default=240.0,
+        description=(
+            "An ask_assistant request still running at AGENT_AUDIO_ASK_TIMEOUT_S keeps running in the background "
+            "until this many seconds after it started, and its answer is told when it lands. "
+            "0 (or not above the ask timeout) = no background: the timeout is the apology."
+        ),
+    )
     AGENT_AUDIO_PROGRESS_EVERY_S: float = Field(
         default=8.0, description="While ask_assistant waits, repeat the progress line this often. 0 = once."
     )

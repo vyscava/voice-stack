@@ -81,6 +81,15 @@ AUDIO_TURNS = Counter(
 )
 for _outcome in ("audio", "tool", "fallback", "error"):
     AUDIO_TURNS.labels(outcome=_outcome)
+BACKGROUND_ASKS = Counter(
+    "voice_agent_background_asks_total",
+    "ask_assistant requests that outlasted the ask timeout and kept running in the background, by outcome: "
+    "started, answered, failed (the inner brain errored), expired (AGENT_AUDIO_ASK_BACKGROUND_S), "
+    "cancelled (the call ended first), repeat (a second ask while one was pending: no new request).",
+    ["outcome"],
+)
+for _outcome in ("started", "answered", "failed", "expired", "cancelled", "repeat"):
+    BACKGROUND_ASKS.labels(outcome=_outcome)
 AUDIO_CLIPS = Counter(
     "voice_agent_audio_clips_total",
     "Fixed lines of an audio-mode call, by how they were spoken: cached (audio model voice) or tts (no clip yet).",
