@@ -488,6 +488,21 @@ async def entrypoint(ctx: JobContext) -> None:
     elif settings.AGENT_GREETING:
         # Audio mode: the greeting in the talking model's voice (one voice), from the clip cache.
         await say_greeting(session, settings, clips=shared_clips() if audio_mode else None)
+    start_missed_answers(agent, ctx.room, outbound)
+
+
+def start_missed_answers(agent: Any, room: Any, outbound: dict[str, str] | None) -> bool:
+    """Audio mode, a call IN: tell what this caller missed on their last call, after the greeting.
+
+    Never on an outbound call: whoever answers that number (or its voicemail) is not known to be the caller.
+    """
+    start_missed = getattr(agent, "start_missed", None)
+    if start_missed is None or outbound is not None:
+        return False
+    from voice_agent.audio_late import caller_key
+
+    start_missed(caller_key(room))
+    return True
 
 
 def make_deepfilter(settings: Settings) -> DeepFilter:

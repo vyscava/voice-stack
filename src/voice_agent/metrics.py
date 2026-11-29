@@ -85,11 +85,21 @@ BACKGROUND_ASKS = Counter(
     "voice_agent_background_asks_total",
     "ask_assistant requests that outlasted the ask timeout and kept running in the background, by outcome: "
     "started, answered, failed (the inner brain errored), expired (AGENT_AUDIO_ASK_BACKGROUND_S), "
-    "cancelled (the call ended first), repeat (a second ask while one was pending: no new request).",
+    "cancelled (the call ended first), repeat (the same question while it was running: no new request), "
+    "busy (too many asks in flight: no new request).",
     ["outcome"],
 )
-for _outcome in ("started", "answered", "failed", "expired", "cancelled", "repeat"):
+for _outcome in ("started", "answered", "failed", "expired", "cancelled", "repeat", "busy"):
     BACKGROUND_ASKS.labels(outcome=_outcome)
+LATE_ANSWERS = Counter(
+    "voice_agent_late_answers_total",
+    "Late answers of background asks, by state: returned, played (said to the end), undelivered (its delivery "
+    "turns kept failing), missed (the call ended first: kept for the caller's next call), restored (brought into "
+    "the next call).",
+    ["state"],
+)
+for _state in ("returned", "played", "undelivered", "missed", "restored"):
+    LATE_ANSWERS.labels(state=_state)
 AUDIO_CLIPS = Counter(
     "voice_agent_audio_clips_total",
     "Fixed lines of an audio-mode call, by how they were spoken: cached (audio model voice) or tts (no clip yet).",
