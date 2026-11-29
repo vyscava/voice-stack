@@ -179,6 +179,10 @@ class NatsBrain:
         self._agent = agent
         self._timeout_s = timeout_s
 
+    def with_timeout(self, timeout_s: float) -> NatsBrain:
+        """The same peer connection with another reply timeout (shared: close only one)."""
+        return NatsBrain(agent=self._agent, timeout_s=timeout_s)
+
     async def reply(
         self, history: list[Turn], *, call_id: str, turn_id: int, language: str | None
     ) -> AsyncIterator[str]:

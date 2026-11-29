@@ -53,6 +53,8 @@ class HostedSTT(stt.STT[Any]):
     async def _recognize_impl(
         self, buffer: AudioBuffer, *, language: NotGivenOr[str] = NOT_GIVEN, conn_options: APIConnectOptions
     ) -> stt.SpeechEvent:
+        if not buffer:
+            raise APIConnectionError("hosted STT got no audio", retryable=False)
         wav = rtc.combine_audio_frames(buffer).to_wav_bytes()
         form: dict[str, Any] = {"model": self._model}
         if self._keyterms:
@@ -63,7 +65,7 @@ class HostedSTT(stt.STT[Any]):
                 headers={"Authorization": f"Bearer {self._key}"},
                 data=form,
                 files={"file": ("file.wav", wav, "audio/wav")},
-                timeout=httpx.Timeout(30.0, connect=conn_options.timeout),
+                timeout=httpx.Timeout(conn_options.timeout),
             )
         except httpx.TimeoutException:
             raise APITimeoutError() from None

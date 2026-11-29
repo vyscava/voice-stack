@@ -63,6 +63,35 @@ def test_the_ask_timeout_and_progress_defaults():
     assert s.AGENT_AUDIO_ASK_TIMEOUT_S == 45.0 and s.AGENT_AUDIO_PROGRESS_EVERY_S == 8.0
 
 
+def fast(agent, every):
+    """Progress repeats at test speed: the setting itself refuses anything under two seconds."""
+    agent._settings = agent._settings.model_copy(update={"AGENT_AUDIO_PROGRESS_EVERY_S": every})
+    return agent
+
+
+async def run_while_playing(agent):
+    """The turn with a consumer taking lines off the channel the way a running tts_node does."""
+    lines: list[str] = []
+    out: list[str] = []
+
+    async def consume():
+        while True:
+            for channel in list(agent._channels):
+                while not channel.queue.empty():
+                    kind, value = channel.queue.get_nowait()
+                    if kind == "tts" and isinstance(value, str):
+                        lines.append(value)
+            await asyncio.sleep(0.005)
+
+    consumer = asyncio.ensure_future(consume())
+    try:
+        out = await run(agent)
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+    return {"out": out, "lines": lines}
+
+
 @pytest.mark.asyncio
 async def test_progress_lines_repeat_and_rotate_on_a_slow_inner_brain():
     agent = make(
@@ -70,12 +99,12 @@ async def test_progress_lines_repeat_and_rotate_on_a_slow_inner_brain():
         Inner(delay=0.5),
         AGENT_ACK_AFTER_S=0.02,
         AGENT_PROGRESS_AFTER_S=0.04,
-        AGENT_AUDIO_PROGRESS_EVERY_S=0.06,
         AGENT_MSG_PROGRESS="One.|Two.|Three.",
         AGENT_AUDIO_ASK_TIMEOUT_S=5,
     )
-    out = await run(agent)
-    lines = texts(agent)
+    fast(agent, 0.06)
+    spoken = await run_while_playing(agent)
+    out, lines = spoken["out"], spoken["lines"]
     assert lines[0] == "Hmm, let me think. "
     progress = lines[1:]
     assert len(progress) >= 4  # not once: every 0.06 s for ~0.4 s
@@ -104,8 +133,8 @@ async def test_no_line_plays_once_the_answer_has_arrived():
         Inner(delay=0.1),
         AGENT_ACK_AFTER_S=0.02,
         AGENT_PROGRESS_AFTER_S=0.03,
-        AGENT_AUDIO_PROGRESS_EVERY_S=0.05,
     )
+    fast(agent, 0.05)
     await run(agent)
     channel = agent._channels[-1]
     size = channel.queue.qsize()
@@ -321,3 +350,165 @@ def test_no_peak_is_recorded_when_the_filter_is_off():
     drain(inp, 1)  # pass-through: the filter never ran
     assert peak_count() == count
     assert SAMPLE_RATE == 48000
+
+
+@pytest.mark.asyncio
+async def test_a_progress_repeat_is_skipped_while_lines_are_still_unspoken():
+    agent = make(
+        FakeAudio([ASK], [Pcm(b"\x00\x00")]),
+        Inner(delay=0.6),
+        AGENT_ACK_AFTER_S=0.02,
+        AGENT_PROGRESS_AFTER_S=0.04,
+        AGENT_MSG_PROGRESS="One.|Two.|Three.",
+        AGENT_AUDIO_ASK_TIMEOUT_S=5,
+    )
+    fast(agent, 0.05)
+    channel_items: list[str] = []
+
+    async def late_consumer():
+        await asyncio.sleep(0.3)  # nobody plays for 0.3 s: the lines would pile up
+        channel = agent._channels[-1]
+        channel_items.append(str(channel.queue.qsize()))
+
+    watcher = asyncio.ensure_future(late_consumer())
+    await run(agent)
+    await watcher
+    # think + first progress (2 text lines + 2 flushes) = 4 items; no repeat joined them while unspoken
+    assert channel_items == ["4"]
+
+
+@pytest.mark.asyncio
+async def test_progress_repeats_are_capped():
+    from voice_agent import audio_agent
+
+    agent = make(
+        FakeAudio([ASK], [Pcm(b"\x00\x00")]),
+        Inner(delay=0.7),
+        AGENT_ACK_AFTER_S=0.01,
+        AGENT_PROGRESS_AFTER_S=0.02,
+        AGENT_MSG_PROGRESS="P.",
+        AGENT_AUDIO_ASK_TIMEOUT_S=5,
+    )
+    fast(agent, 0.02)
+    lines = (await run_while_playing(agent))["lines"]
+    assert 1 <= lines.count("P. ") <= audio_agent.MAX_PROGRESS_REPEATS + 1
+
+
+def test_progress_every_is_zero_or_at_least_two_seconds():
+    assert Settings(AGENT_AUDIO_PROGRESS_EVERY_S=0).AGENT_AUDIO_PROGRESS_EVERY_S == 0
+    assert Settings(AGENT_AUDIO_PROGRESS_EVERY_S=2).AGENT_AUDIO_PROGRESS_EVERY_S == 2
+    for bad in (0.5, 1.9, -1):
+        with pytest.raises(ValidationError):
+            Settings(AGENT_AUDIO_PROGRESS_EVERY_S=bad)
+
+
+# ---- the NATS ask brain ------------------------------------------------------------------
+
+
+class SlowPeer:
+    def __init__(self, reply="The crew finished the migration.", delay=0.05):
+        self.reply, self.delay, self.calls = reply, delay, []
+
+    async def ask(self, text, *, timeout_s, meta=None):
+        self.calls.append((text, timeout_s))
+        await asyncio.sleep(self.delay)  # stands for a 30 s crew reply
+        return self.reply
+
+    async def close(self):
+        pass
+
+
+@pytest.mark.asyncio
+async def test_a_nats_ask_gets_the_ask_timeout_and_a_long_reply_is_spoken():
+    from voice_agent import audio_agent
+    from voice_agent.brains import NatsBrain
+
+    peer = SlowPeer()
+    s = Settings(
+        AGENT_BRAIN="audio",
+        AGENT_BRAIN_INNER="nats",
+        AGENT_BRAIN_TIMEOUT_S=12,
+        AGENT_AUDIO_ASK_TIMEOUT_S=45,
+        AGENT_ACK_AFTER_S=0,
+        AGENT_MSG_APOLOGY="Sorry!",
+    )
+    brain = NatsBrain(agent=peer, timeout_s=s.AGENT_BRAIN_TIMEOUT_S)
+    agent, _close = audio_agent.build_audio_agent(s, brain=brain, call_id="c")
+    agent._audio = FakeAudio([ASK], [Pcm(b"\x00\x00")])
+    out = await run(agent)
+    assert "Sorry!" not in out
+    ((_, timeout_s),) = peer.calls
+    assert timeout_s == 50.0  # the ask timeout plus the margin, not the 12 s of a chat turn
+    assert brain._timeout_s == 12  # normal cascade turns keep the brain timeout
+    assert agent._ask_brain._agent is peer
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_nats_turn_still_uses_the_brain_timeout():
+    from voice_agent.brains import NatsBrain, Turn
+
+    peer = SlowPeer("Hi.")
+    brain = NatsBrain(agent=peer, timeout_s=12)
+    _ = [c async for c in brain.reply([Turn("user", "hi")], call_id="c", turn_id=1, language=None)]
+    assert peer.calls == [("hi", 12)]
+
+
+# ---- STT closed with the call ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_closing_the_session_stt_closes_every_http_client_in_the_chain():
+    s = Settings(AGENT_STT_PROVIDER="openrouter", AGENT_OPENROUTER_API_KEY=SecretStr(KEY))
+    session = worker.build_session(s, vad=object())
+    chain = session.stt
+    assert isinstance(chain, FallbackBatchSTT) and not chain.primary._client.is_closed
+    await chain.aclose()
+    assert chain.primary._client.is_closed  # the hosted client
+
+
+def test_the_entrypoint_registers_the_stt_close_with_the_call():
+    import inspect
+
+    assert "ctx.add_shutdown_callback(session.stt.aclose)" in inspect.getsource(worker.entrypoint)
+
+
+@pytest.mark.asyncio
+async def test_fallback_batch_stt_closes_both_children():
+    closed = []
+
+    class Child(stt.STT):
+        def __init__(self, name):
+            super().__init__(capabilities=stt.STTCapabilities(streaming=False, interim_results=False))
+            self.name = name
+
+        async def _recognize_impl(self, buffer, *, language=None, conn_options):  # pragma: no cover
+            raise NotImplementedError
+
+        async def aclose(self):
+            closed.append(self.name)
+
+    await FallbackBatchSTT(primary=Child("primary"), fallback=Child("fallback")).aclose()
+    assert closed == ["primary", "fallback"]
+
+
+# ---- hosted STT details ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_read_timeout_is_the_connect_options_timeout():
+    seen = {}
+
+    def handler(request):
+        seen["timeout"] = request.extensions["timeout"]
+        return httpx.Response(200, json={"text": "x"})
+
+    await hosted(handler).recognize(buffer(), conn_options=APIConnectOptions(max_retry=0, timeout=7.0))
+    assert seen["timeout"] == {"connect": 7.0, "read": 7.0, "write": 7.0, "pool": 7.0}
+
+
+@pytest.mark.asyncio
+async def test_an_empty_buffer_is_an_api_error_not_a_value_error():
+    from livekit.agents import APIError
+
+    with pytest.raises(APIError):
+        await hosted(ok)._recognize_impl([], conn_options=ONCE)

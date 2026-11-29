@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -514,6 +514,13 @@ class Settings(BaseSettings):
         default="Desculpa, não consegui pensar nisso agora. Tenta de novo daqui a pouco.",
         description="The apology for a Portuguese turn.",
     )
+
+    @field_validator("AGENT_AUDIO_PROGRESS_EVERY_S")
+    @classmethod
+    def _progress_every_is_off_or_sane(cls, value: float) -> float:
+        if value != 0 and value < 2:  # a progress line every second would talk over the caller's silence
+            raise ValueError("AGENT_AUDIO_PROGRESS_EVERY_S must be 0 or at least 2")
+        return value
 
     # Debug settings
     DEBUG_PRESERVE_FAILED_UPLOADS: bool = Field(

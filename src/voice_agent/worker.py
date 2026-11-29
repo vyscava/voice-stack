@@ -402,6 +402,8 @@ async def entrypoint(ctx: JobContext) -> None:
         agent = VoiceAgent(brain=brain, settings=settings, call_id=call_id, ticker=ticker)
     vad = await asyncio.to_thread(shared_vad)  # first load reads the model from disk
     session = build_session(settings, vad=vad)
+    if session.stt is not None:  # built per call: its HTTP clients (hosted, fallback chain) close with the call
+        ctx.add_shutdown_callback(session.stt.aclose)
     state = {"agent": "initializing", "voice": settings.AGENT_VOICE_EN}
 
     voice_en, voice_pt = voice_switching(settings)
