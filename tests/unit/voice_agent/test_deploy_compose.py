@@ -182,3 +182,16 @@ def test_audio_brain_settings_pass_through_with_the_settings_own_defaults():
     # every audio setting is forwarded, whatever it is called
     audio = {n for n in Settings.model_fields if n.startswith("AGENT_AUDIO_")}
     assert audio <= set(env)
+
+
+def test_hosted_speech_provider_settings_pass_through_with_their_defaults():
+    env = _agent_environment()
+    for name in (
+        "AGENT_OPENROUTER_BASE_URL",
+        "AGENT_STT_PROVIDER",
+        "AGENT_STT_MODEL",
+        "AGENT_TTS_PROVIDER",
+        "AGENT_TTS_MODEL",
+    ):
+        assert name in Settings.model_fields, name
+        assert env[name] == "${" + name + ":-" + Settings.model_fields[name].default + "}", name

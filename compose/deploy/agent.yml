@@ -66,6 +66,10 @@ services:
       AGENT_AUDIO_TIMEOUT_S: ${AGENT_AUDIO_TIMEOUT_S:-5.0}
       AGENT_AUDIO_PERSONA: ${AGENT_AUDIO_PERSONA:-You are a friendly, helpful voice assistant on a phone call. Be warm, natural and to the point.}
       AGENT_AUDIO_PERSONA_TTL_S: ${AGENT_AUDIO_PERSONA_TTL_S:-21600}
+      AGENT_STT_PROVIDER: ${AGENT_STT_PROVIDER:-local}
+      AGENT_STT_MODEL: ${AGENT_STT_MODEL:-deepgram/nova-3}
+      AGENT_TTS_PROVIDER: ${AGENT_TTS_PROVIDER:-local}
+      AGENT_TTS_MODEL: ${AGENT_TTS_MODEL:-deepgram/aura-2}
       AGENT_NOISE_FILTER: ${AGENT_NOISE_FILTER:-off}
       AGENT_NOISE_FILTER_ATTENUATION_DB: ${AGENT_NOISE_FILTER_ATTENUATION_DB:-100}
       # Turn taking and barge-in gating (defaults are the settings' own).

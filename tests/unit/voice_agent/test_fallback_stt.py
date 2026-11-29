@@ -196,3 +196,17 @@ def test_the_fallback_series_exist_before_the_first_event() -> None:
         assert f'voice_agent_stt_primary_fallbacks_total{{reason="{reason}"}}' in text
     for service in ("primary", "fallback"):
         assert f'voice_agent_stt_requests_total{{service="{service}"}}' in text
+
+
+class _StatusError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize(("status", "level"), [(401, "ERROR"), (404, "ERROR"), (503, "WARNING")])
+async def test_a_misconfigured_primary_logs_at_error_level(status: int, level: str, caplog: Any) -> None:
+    primary, fallback = FakeSTT("hosted", fail=_StatusError(status)), FakeSTT("local")
+    caplog.set_level("WARNING", logger="voice_agent")
+    assert await _text(_adapter(primary, fallback)) == "from local"
+    assert [r.levelname for r in caplog.records if "primary ASR failed" in r.getMessage()] == [level]

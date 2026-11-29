@@ -313,8 +313,8 @@ class Settings(BaseSettings):
         default="",
         description="Fallback opening; {reason} and {name} are filled in. Empty = built-in line.",
     )
-    # Hosted speech models (OpenRouter): read by scripts/bench_audio.py and by the
-    # audio brain. Never logged.
+    # Hosted speech models (OpenRouter): the audio brain, hosted STT/TTS
+    # (AGENT_*_PROVIDER=openrouter) and scripts/bench_audio.py. Never logged.
     AGENT_OPENROUTER_API_KEY: SecretStr = Field(
         default=SecretStr(""), description="OpenRouter API key for hosted speech models."
     )
@@ -344,6 +344,15 @@ class Settings(BaseSettings):
     AGENT_NOISE_FILTER_ATTENUATION_DB: float = Field(
         default=100.0, description="How far the filter may push noise down, in dB (100 = no limit)."
     )
+    # Hosted speech-to-text / text-to-speech through OpenRouter (OpenAI-compatible
+    # /audio/transcriptions and /audio/speech), selectable per deployment. "local" keeps
+    # this project's own ASR and TTS services. Hosted STT is batch per VAD segment, with
+    # the local ASR as its fallback; hosted TTS uses AGENT_VOICE_EN for every language,
+    # which must then name a voice the hosted model offers.
+    AGENT_STT_PROVIDER: str = Field(default="local", description="local | openrouter")
+    AGENT_STT_MODEL: str = Field(default="deepgram/nova-3", description="Hosted STT model (openrouter provider).")
+    AGENT_TTS_PROVIDER: str = Field(default="local", description="local | openrouter")
+    AGENT_TTS_MODEL: str = Field(default="deepgram/aura-2", description="Hosted TTS model (openrouter provider).")
     AGENT_CALL_CALLER_NAME: str = Field(
         default="", description="Who is calling, named by the built-in fallback opening. Empty = not named."
     )

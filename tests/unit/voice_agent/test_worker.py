@@ -761,3 +761,91 @@ async def test_session_accepts_the_gated_interruption_options():
 
     session = AgentSession(turn_handling=worker.turn_handling(_settings(AGENT_INTERRUPT_MIN_WORDS=2)))
     assert session.options.interruption["min_words"] == 2
+
+
+def test_local_speech_by_default():
+    from voice_agent.fallback_stt import FallbackBatchSTT
+
+    s = _settings()
+    got = worker.build_stt(s, vad=object())
+    assert not isinstance(got, FallbackBatchSTT)
+    assert str(got._client.base_url).startswith("http://asr:5001")
+    tts = worker.build_tts(s)
+    assert "openrouter" not in str(tts._client.base_url)
+
+
+def test_hosted_stt_is_primary_with_local_fallback():
+    from pydantic import SecretStr
+
+    from voice_agent.fallback_stt import FallbackBatchSTT
+
+    s = _settings(
+        AGENT_STT_PROVIDER="openrouter", AGENT_OPENROUTER_API_KEY=SecretStr("k"), AGENT_STT_MODEL="deepgram/nova-3"
+    )
+    got = worker.build_stt(s, vad=object())
+    assert isinstance(got, FallbackBatchSTT)
+    assert str(got._primary._client.base_url).startswith("https://openrouter.ai/api/v1")
+    assert got._primary._opts.model == "deepgram/nova-3"
+
+
+def test_hosted_tts_uses_the_hosted_model_and_voice():
+    from pydantic import SecretStr
+
+    s = _settings(
+        AGENT_TTS_PROVIDER="openrouter",
+        AGENT_OPENROUTER_API_KEY=SecretStr("k"),
+        AGENT_TTS_MODEL="deepgram/aura-2",
+        AGENT_VOICE_EN="aura-2-thalia-en",
+    )
+    tts = worker.build_tts(s)
+    assert str(tts._client.base_url).startswith("https://openrouter.ai/api/v1")
+    assert (tts._opts.model, tts._opts.voice) == ("deepgram/aura-2", "aura-2-thalia-en")
+
+
+@pytest.mark.parametrize("name", ["AGENT_STT_PROVIDER", "AGENT_TTS_PROVIDER"])
+def test_hosted_provider_without_a_key_fails_at_startup(name):
+    with pytest.raises(ValueError, match="AGENT_OPENROUTER_API_KEY"):
+        worker.worker_options(_settings(**{name: "openrouter"}))
+
+
+def test_unknown_speech_provider_fails_at_startup():
+    with pytest.raises(ValueError, match="AGENT_TTS_PROVIDER"):
+        worker.worker_options(_settings(AGENT_TTS_PROVIDER="elevenlabs"))
+
+
+def _hosted(**kw):
+    from pydantic import SecretStr
+
+    return _settings(AGENT_OPENROUTER_API_KEY=SecretStr("k"), **kw)
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "bf_isabella", "pf_dora"])
+def test_hosted_tts_with_a_local_voice_fails_at_startup(voice):
+    with pytest.raises(ValueError, match="local voice"):
+        worker.worker_options(_hosted(AGENT_TTS_PROVIDER="openrouter", AGENT_VOICE_EN=voice))
+
+
+def test_hosted_tts_with_a_hosted_voice_starts():
+    worker.worker_options(_hosted(AGENT_TTS_PROVIDER="openrouter", AGENT_VOICE_EN="aura-2-thalia-en"))
+
+
+def test_hosted_tts_never_switches_to_the_portuguese_voice():
+    s = _hosted(AGENT_TTS_PROVIDER="openrouter", AGENT_VOICE_EN="aura-2-thalia-en", AGENT_VOICE_PT="pf_dora")
+    assert worker.voice_switching(s) == ("aura-2-thalia-en", "aura-2-thalia-en")
+    assert worker.voice_switching(_settings()) == (_settings().AGENT_VOICE_EN, _settings().AGENT_VOICE_PT)
+
+
+@pytest.mark.parametrize("url", [" ", "http://example.com/api/v1", "ftp://example.com/v1"])
+@pytest.mark.parametrize("name", ["AGENT_STT_PROVIDER", "AGENT_TTS_PROVIDER"])
+def test_hosted_speech_needs_an_https_base_url(name, url):
+    with pytest.raises(ValueError, match="AGENT_OPENROUTER_BASE_URL"):
+        worker.worker_options(
+            _hosted(**{name: "openrouter"}, AGENT_OPENROUTER_BASE_URL=url, AGENT_VOICE_EN="aura-2-thalia-en")
+        )
+
+
+@pytest.mark.parametrize("url", ["https://example.com/api/v1", "http://localhost:8080/v1", "http://127.0.0.1/v1"])
+def test_hosted_speech_accepts_https_or_loopback_http(url):
+    worker.worker_options(
+        _hosted(AGENT_TTS_PROVIDER="openrouter", AGENT_OPENROUTER_BASE_URL=url, AGENT_VOICE_EN="aura-2-thalia-en")
+    )

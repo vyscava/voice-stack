@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator
@@ -26,7 +27,7 @@ from livekit.plugins import openai, silero
 
 from core.settings import Settings, get_settings
 from voice_agent import metrics
-from voice_agent.audio_brain import check_audio_settings, inner_settings
+from voice_agent.audio_brain import check_audio_settings, check_openrouter_url, inner_settings
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
 from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode
@@ -97,6 +98,81 @@ def _openai_stt(base_url: str) -> openai.STT:
     return openai.STT(base_url=base_url.rstrip("/") + "/v1", api_key="unused", model="whisper-1", detect_language=True)
 
 
+def speech_provider(raw: str, name: str) -> str:
+    value = raw.strip().lower()
+    if value not in ("local", "openrouter"):
+        raise ValueError(f"unknown {name} {raw!r}: expected 'local' or 'openrouter'")
+    return value
+
+
+# Local (Kokoro-style) voice names: "af_heart", "bf_isabella", "pf_dora". A hosted model
+# offers its own voices, so one of these with hosted TTS would fail every utterance.
+_LOCAL_VOICE = re.compile(r"^[a-z]{2}_[a-z]+$")
+
+
+def check_hosted_speech(settings: Settings) -> None:
+    """Fail at startup on a hosted setup that would fail, or go silent, mid-call."""
+    stt_hosted = speech_provider(settings.AGENT_STT_PROVIDER, "AGENT_STT_PROVIDER") == "openrouter"
+    tts_hosted = speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter"
+    if stt_hosted or tts_hosted:
+        _hosted_key(settings)
+        check_openrouter_url(settings)
+    if tts_hosted and _LOCAL_VOICE.fullmatch(settings.AGENT_VOICE_EN.strip()):
+        raise ValueError(
+            f"AGENT_VOICE_EN={settings.AGENT_VOICE_EN!r} is a local voice; with AGENT_TTS_PROVIDER=openrouter "
+            "set a voice the hosted model offers"
+        )
+    if stt_hosted:
+        logger.info("hosted STT: batch per segment (AGENT_STT_MODE is not used); no language detection")
+
+
+def voice_switching(settings: Settings) -> tuple[str, str]:
+    """The (en, pt) voices a detected language may switch between.
+
+    Hosted TTS keeps one voice: a hosted model may have no Portuguese voice, and a
+    wrong one would only fail when a Portuguese turn arrives. Hosted STT reports no
+    language, so it never switches either way.
+    """
+    if speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter":
+        return settings.AGENT_VOICE_EN, settings.AGENT_VOICE_EN
+    return settings.AGENT_VOICE_EN, settings.AGENT_VOICE_PT
+
+
+def _hosted_key(settings: Settings) -> str:
+    key = settings.AGENT_OPENROUTER_API_KEY.get_secret_value().strip()
+    if not key:
+        raise ValueError("AGENT_OPENROUTER_API_KEY is required for a hosted (openrouter) STT or TTS provider")
+    return key
+
+
+def _hosted_stt(settings: Settings) -> openai.STT:
+    return openai.STT(
+        base_url=settings.AGENT_OPENROUTER_BASE_URL.rstrip("/"),
+        api_key=_hosted_key(settings),
+        model=settings.AGENT_STT_MODEL,
+        detect_language=True,
+    )
+
+
+def build_tts(settings: Settings) -> openai.TTS:
+    if speech_provider(settings.AGENT_TTS_PROVIDER, "AGENT_TTS_PROVIDER") == "openrouter":
+        # 24 kHz 16-bit PCM, the same format the local service returns (checked per model).
+        return openai.TTS(
+            base_url=settings.AGENT_OPENROUTER_BASE_URL.rstrip("/"),
+            api_key=_hosted_key(settings),
+            model=settings.AGENT_TTS_MODEL,
+            voice=settings.AGENT_VOICE_EN,
+            response_format="pcm",
+        )
+    return openai.TTS(
+        base_url=settings.AGENT_TTS_URL.rstrip("/") + "/v1",
+        api_key="unused",
+        model="tts-1",
+        voice=settings.AGENT_VOICE_EN,
+        response_format="pcm",
+    )
+
+
 def build_batch_stt(settings: Settings) -> stt.STT[Any]:
     """AGENT_ASR_URL alone, or AGENT_ASR_PRIMARY_URL first with AGENT_ASR_URL as its fallback."""
     batch = _openai_stt(settings.AGENT_ASR_URL)
@@ -117,6 +193,14 @@ def build_stt(settings: Settings, *, vad: Any) -> stt.STT[Any]:
     Built per call: a streaming fallback lasts for the rest of that call only.
     """
     batch = build_batch_stt(settings)
+    if speech_provider(settings.AGENT_STT_PROVIDER, "AGENT_STT_PROVIDER") == "openrouter":
+        # Hosted STT is batch only: the hosted model first, the local ASR as its fallback.
+        return FallbackBatchSTT(
+            primary=_hosted_stt(settings),
+            fallback=batch,
+            primary_timeout_s=settings.AGENT_ASR_PRIMARY_TIMEOUT_S,
+            cooldown_s=settings.AGENT_ASR_PRIMARY_COOLDOWN_S,
+        )
     if stt_mode(settings) == "batch":
         return batch
     url = stream_url(settings.AGENT_ASR_URL, settings.AGENT_ASR_STREAM_URL)
@@ -126,13 +210,7 @@ def build_stt(settings: Settings, *, vad: Any) -> stt.STT[Any]:
 def build_session(settings: Settings, *, vad: Any) -> AgentSession[Any]:
     return AgentSession(
         stt=build_stt(settings, vad=vad),
-        tts=openai.TTS(
-            base_url=settings.AGENT_TTS_URL.rstrip("/") + "/v1",
-            api_key="unused",
-            model="tts-1",
-            voice=settings.AGENT_VOICE_EN,
-            response_format="pcm",
-        ),
+        tts=build_tts(settings),
         llm=openai.LLM(base_url=_PLACEHOLDER_LLM_URL, api_key="unused", model="placeholder"),
         vad=vad,
         turn_handling=turn_handling(settings),  # type: ignore[arg-type]
@@ -311,15 +389,15 @@ async def entrypoint(ctx: JobContext) -> None:
     session = build_session(settings, vad=vad)
     state = {"agent": "initializing", "voice": settings.AGENT_VOICE_EN}
 
+    voice_en, voice_pt = voice_switching(settings)
+
     @session.on("user_input_transcribed")
     def _on_transcript(ev: Any) -> None:
         if not ev.is_final:
             return
         if ev.language:
             agent.language = ev.language
-        voice = voice_for_language(
-            ev.language, en=settings.AGENT_VOICE_EN, pt=settings.AGENT_VOICE_PT, current=state["voice"]
-        )
+        voice = voice_for_language(ev.language, en=voice_en, pt=voice_pt, current=state["voice"])
         if voice != state["voice"]:
             state["voice"] = voice
             if session.tts is not None:
@@ -380,6 +458,7 @@ def worker_options(settings: Settings) -> WorkerOptions:
     noise_filter_mode(settings.AGENT_NOISE_FILTER)
     if settings.AGENT_BRAIN.strip().lower() == "audio":
         check_audio_settings(settings)  # no key or a bad inner brain fails here, not on every call
+    check_hosted_speech(settings)
     # Threads, not processes: calls share one VAD model and one metrics registry.
     return WorkerOptions(
         entrypoint_fnc=entrypoint,
