@@ -148,6 +148,14 @@ def test_check_agent_reports_a_module_that_does_not_import(monkeypatch: pytest.M
     assert "voice_agent_does_not_exist does not import" in failures[0]
 
 
+def test_check_noise_filter_reports_a_missing_library(tmp_path) -> None:
+    import assert_runtime
+
+    failures: list[str] = []
+    assert_runtime.check_noise_filter(failures, str(tmp_path / "missing.so"))
+    assert len(failures) == 1 and failures[0].startswith("noise filter ")
+
+
 def test_check_absent_flags_an_installed_forbidden_module() -> None:
     import assert_runtime
 
@@ -163,7 +171,7 @@ EXPECTED_CHECKS = {
     "kokoro": ["interpreter", "asr", "kokoro:True", "absent:kokoro"],
     "cuda": ["interpreter", "asr", "torch:cuda", "whisper_torch", "xtts:cuda", "ct2:cuda", "ort:cuda", "kokoro:True"],
     "rocm": ["interpreter", "asr", "torch:rocm", "whisper_torch", "xtts:rocm", "ct2:rocm", "ort:rocm", "kokoro:True"],
-    "agent": ["interpreter", "agent", "absent:agent"],
+    "agent": ["interpreter", "agent", "noise_filter", "absent:agent"],
     "asr-cuda": ["interpreter", "asr", "ct2:cuda", "cuda_libs", "absent:kokoro"],
 }
 
@@ -183,6 +191,7 @@ def _record_checks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(ar, "check_ctranslate2_gpu", lambda f, v: calls.append(f"ct2:{v}"))
     monkeypatch.setattr(ar, "check_onnxruntime_variant", lambda f, v: calls.append(f"ort:{v}"))
     monkeypatch.setattr(ar, "check_agent", lambda f: calls.append("agent"))
+    monkeypatch.setattr(ar, "check_noise_filter", lambda f: calls.append("noise_filter"))
     monkeypatch.setattr(ar, "check_cuda_libraries", lambda f, libs: calls.append("cuda_libs"))
     monkeypatch.setattr(ar, "check_absent", lambda f, mods: calls.append(f"absent:{forbidden[mods]}"))
     return calls

@@ -29,6 +29,16 @@ BRAIN_FAILURES = Counter("voice_agent_brain_failures_total", "Brain replies repl
 BARGE_INS = Counter("voice_agent_barge_ins_total", "Times the caller started talking while the agent spoke.")
 CALLS = Counter("voice_agent_calls_total", "Calls started.")
 OUTBOUND_CALLS = Counter("voice_agent_outbound_calls_total", "Outbound calls, by result.", ["result"])
+NOISE_FILTER_SECONDS = Histogram(
+    "voice_agent_noise_filter_seconds",
+    "Time the noise filter spent on one input frame.",
+    buckets=(0.001, 0.0025, 0.005, 0.01, 0.02, 0.03, 0.05, 0.1),
+)
+NOISE_FILTER_FAILURES = Counter(
+    "voice_agent_noise_filter_failures_total",
+    "Calls whose noise filter was switched off (raw audio passed through), by reason (load, error, format, no_input).",
+    ["reason"],
+)
 OUTBOUND_OPENINGS = Counter(
     "voice_agent_outbound_openings_total",
     "Openings spoken on answered outbound calls, by source (brain, fallback).",
