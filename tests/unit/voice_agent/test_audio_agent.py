@@ -177,7 +177,9 @@ async def test_a_second_progress_line_follows_the_think_line_on_a_long_wait():
 @pytest.mark.asyncio
 async def test_a_slow_inner_brain_times_out_into_the_apology_and_no_second_request():
     audio = FakeAudio([ASK])
-    agent = make(audio, Inner(delay=5), AGENT_AUDIO_ASK_TIMEOUT_S=0.1, AGENT_ACK_AFTER_S=0)
+    agent = make(
+        audio, Inner(delay=5), AGENT_AUDIO_ASK_TIMEOUT_S=0.1, AGENT_AUDIO_ASK_BACKGROUND_S=0, AGENT_ACK_AFTER_S=0
+    )
     before = audio_count("error")
     assert await run(agent) == ["Sorry!"]
     assert shape(queued(agent)) == [("tts", "Sorry!"), ("end", None)]
