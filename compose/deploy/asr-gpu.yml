@@ -9,7 +9,9 @@
 # fallback, so this one being down never stops a call.
 #
 # The service listens on the host's port 5011 (the agent on the CPU host calls
-# it over the LAN); nothing on it changes state beyond a transcript cache.
+# it over the LAN, as does private browser dictation). It keeps no transcript
+# cache, writes no media to disk, cannot swap and cannot dump core; the only
+# persistence is the read-only model volume.
 
 services:
   asr-gpu:
@@ -34,8 +36,11 @@ services:
       ASR_MODEL_REVISION: 0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf
       ASR_MODEL_LOCATION: /app/models
       ASR_NUM_OF_WORKERS: "1"
-      ASR_CACHE_ENABLED: "true"
-      ASR_CACHE_MAX_ITEMS: "100"
+      # No transcript cache: a dictation or call transcript would otherwise sit in
+      # process memory keyed by audio hash. Repeats do not occur in real calls, so
+      # dropping the cache costs nothing measurable.
+      ASR_CACHE_ENABLED: "false"
+      ASR_CACHE_MAX_ITEMS: "0"
       # Beam 5: on the GPU it costs little, and it is what the accuracy
       # measurement used.
       ASR_TRANSCRIBE_BEAM_SIZE: "5"
@@ -59,6 +64,19 @@ services:
 
     volumes:
       - asr-gpu-models:/app/models
+
+    # Media must not reach disk. Starlette spools any upload over 1 MiB to a
+    # file, and the FFmpeg fallback stages input and decoded PCM the same way;
+    # both default to /tmp, so /tmp is memory-backed and bounded.
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+
+    # No swap (RAM-only, matching the tmpfs and the cache-off policy) and no
+    # core dumps, so a crash cannot write process memory to the host disk.
+    mem_swappiness: 0
+    memswap_limit: 4g
+    ulimits:
+      core: 0
 
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
