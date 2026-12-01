@@ -685,7 +685,7 @@ include:
   # security-image.yml template scans one image per pipeline. audit: none
   # because the dependency audit runs on what each image ships.
   - project: gitops/ci-templates
-    ref: v1.9.0
+    ref: v1.11.0
     file: /templates/security.yml
     inputs:
       stage: security
@@ -698,7 +698,7 @@ include:
   # pipeline unless every Default.md section is present and filled
   # (renovate exempt).
   - project: gitops/ci-templates
-    ref: v1.9.0
+    ref: v1.11.0
     file: /templates/mr-description.yml
 
 # The shared security template's MR secret scan (gitleaks) and semgrep are
