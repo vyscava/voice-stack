@@ -10,8 +10,10 @@
 #
 # The service listens on the host's port 5011 (the agent on the CPU host calls
 # it over the LAN, as does private browser dictation). It keeps no transcript
-# cache, writes no media to disk, cannot swap and cannot dump core; the only
-# persistence is the read-only model volume.
+# cache, stages no media on disk, cannot swap and cannot dump core. What still
+# persists is bounded and named: the model volume, which must stay writable
+# because the first start downloads ~1.6 GB into it, and the capped json-file
+# logs below, which carry request metadata rather than transcript text.
 
 services:
   asr-gpu:
@@ -56,7 +58,11 @@ services:
       # Never unload: a reload costs seconds on the first turn of a call.
       ASR_IDLE_TIMEOUT_MINUTES: "0"
       ASR_MAX_CONCURRENT_REQUESTS: "2"
-      MAX_UPLOAD_SIZE_MB: "50"
+      # Memory is the envelope now that /tmp is a tmpfs: a 16 MiB upload decodes
+      # to at most ~340 MiB of 16 kHz mono PCM, so two concurrent requests stay
+      # inside the tmpfs and the 4 GiB limit. Browser dictation caps at 8 MiB and
+      # a call turn is a few seconds of audio, so nothing real gets near it.
+      MAX_UPLOAD_SIZE_MB: "16"
       HF_HOME: /app/models
 
     ports:
@@ -69,7 +75,7 @@ services:
     # file, and the FFmpeg fallback stages input and decoded PCM the same way;
     # both default to /tmp, so /tmp is memory-backed and bounded.
     tmpfs:
-      - /tmp:size=1g,mode=1777
+      - /tmp:size=2g,mode=1777
 
     # No swap (RAM-only, matching the tmpfs and the cache-off policy) and no
     # core dumps, so a crash cannot write process memory to the host disk.
@@ -79,7 +85,10 @@ services:
       core: 0
 
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      # The /tmp probe matters: /health never writes there, so without it a full
+      # tmpfs leaves the container (and the deploy gate) green while every
+      # upload fails with ENOSPC.
+      test: ["CMD-SHELL", "curl -f http://localhost:5001/health && touch /tmp/.hc && rm -f /tmp/.hc"]
       interval: 30s
       timeout: 10s
       retries: 3
