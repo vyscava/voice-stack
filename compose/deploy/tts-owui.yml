@@ -1,0 +1,65 @@
+# Voice Stack TTS for Open WebUI's native read-aloud, on the Open WebUI host.
+#
+# Same Kokoro service and settings as compose/deploy/tts.yml. Only the container
+# name, the port binding and TTS_IDLE_TIMEOUT_MINUTES differ.
+#
+# Port 5002 is bound to loopback: Open WebUI reaches it at http://127.0.0.1:5002
+# and nothing on the LAN can. Set VOICE_STACK_IMAGE to the published kokoro image.
+services:
+  tts:
+    image: ${VOICE_STACK_IMAGE}
+    container_name: voice-stack-tts-owui
+    restart: unless-stopped
+
+    environment:
+      SERVICE_MODE: tts
+      # Resident memory creeps ~465 MiB -> ~925 MiB in ~10 h until the memory
+      # guard 503'd every synthesis. Each serving thread gets its own glibc
+      # malloc arena that is rarely returned to the OS; two arenas bound that
+      # fragmentation. Watch voice_agent_errors_total{component="tts"}.
+      MALLOC_ARENA_MAX: "2"
+      ENV: production
+      LOG_LEVEL: info
+      HOST: 0.0.0.0
+      TTS_PORT: "5002"
+      CORS_ORIGINS: ""
+      DEBUGPY_ENABLE: "false"
+      TTS_ENGINE: kokoro
+      TTS_DEVICE: cpu
+      TTS_KOKORO_MODEL_PATH: /app/models/kokoro/kokoro-v1.0.onnx
+      TTS_KOKORO_VOICES_PATH: /app/models/kokoro/voices-v1.0.bin
+      TTS_KOKORO_DEFAULT_VOICE: af_heart
+      # Explicit, not 0: ONNX Runtime sizes its pool from the host's CPU count,
+      # not the container's, oversubscribes and runs several times slower.
+      TTS_KOKORO_THREADS: "4"
+      TTS_SAMPLE_RATE: "24000"
+      TTS_DEFAULT_LANG: en
+      TTS_AUTO_LANG: "true"
+      # Never unload: a reload costs seconds on the first sentence of a reply.
+      TTS_IDLE_TIMEOUT_MINUTES: "0"
+      TTS_MAX_CONCURRENT_REQUESTS: "2"
+      MAX_UPLOAD_SIZE_MB: "50"
+
+    ports:
+      - "127.0.0.1:5002:5002"
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    deploy:
+      resources:
+        limits:
+          # Kokoro idles at ~465 MiB but its resident memory creeps up while
+          # serving. The service refuses work with 503 once the cgroup passes
+          # 90%, so 2G leaves that creep room.
+          memory: 2G
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
