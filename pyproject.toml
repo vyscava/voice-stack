@@ -116,6 +116,14 @@ tts-xtts = [
   # (libtorchcodec_image.so needs libnvrtc.so.13), so the Dockerfiles install
   # 0.17.0+cpu first. assert_runtime.py asserts +cpu and decodes real audio.
   "torchcodec==0.17.0",
+  # filelock lands here transitively (torch 2.15.0 requires it; transformers ->
+  # huggingface-hub requires it) and nothing bounded it, so the docker layer
+  # cache kept shipping 4.2.4 after pip-audit flagged 30 advisories on that
+  # version (fix versions 4.3.0 x29 / 4.2.12 x1; #42, 2026-12-06). The floor
+  # invalidates the install layers and re-resolves the build to >=4.3.0; both
+  # carriers require it unbounded. Mirrored in asr-whisper and stream below so
+  # every torch/transformers extra asks for the same range.
+  "filelock>=4.3.0",
   # coqui-tts imports six (TTS/tts/utils/text/punctuation.py) without
   # declaring it; today langdetect happens to bring it. Declared so dropping
   # langdetect cannot break `from TTS.api import TTS`.
@@ -153,6 +161,10 @@ asr-whisper = [
   "voice-stack[asr]",
   "openai-whisper",
   "torch==2.15.0",
+  # Same floor as tts-xtts (#42, 2026-12-06): torch requires filelock
+  # unbounded and nothing bounded it, so the images shipped the vulnerable
+  # 4.2.4 until the install layers were invalidated.
+  "filelock>=4.3.0",
 ]
 # Streaming ASR (WebSocket /v1/stream, ASR_STREAM_ENABLED=true): NVIDIA
 # Nemotron 3.5 ASR streaming through Hugging Face Transformers. Optional and in
@@ -176,6 +188,10 @@ stream = [
   # dependencies, well under 5 ms per final. Pinned because src/asr/stream/language.py
   # lists the codes it supports.
   "lingua-language-detector==2.1.1",
+  # Same floor as tts-xtts (#42, 2026-12-06): transformers -> huggingface-hub
+  # requires filelock unbounded; the pins in this extra match tts-xtts so the
+  # two never ask for different versions.
+  "filelock>=4.3.0",
   "numpy",
 ]
 gateway = [
