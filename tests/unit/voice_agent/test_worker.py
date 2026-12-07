@@ -77,6 +77,10 @@ def _simultaneous_arrivals_admitted(num_idle_processes: int) -> int:
         api_secret="s",
     )
     server._devmode, server._draining, server._simulation = False, False, False
+    # A connected, idle worker. livekit-agents 1.9.1 constructs its server `_closed` and
+    # refuses every job until it has connected (`_is_available` checks draining or closed),
+    # so the probe has to open it the way a running worker is.
+    server._closed = False
     server._worker_load, server._reserved_slots = 0.0, 0
     server._proc_pool = types.SimpleNamespace(processes=[])  # no call running
     admitted = 0
