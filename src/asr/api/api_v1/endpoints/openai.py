@@ -12,6 +12,7 @@ that returns the full dict from the engine.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, UploadFile, status
@@ -141,6 +142,10 @@ async def transcriptions(
         # Log request details
         logger.info("Processing transcription request", extra=ctx.to_log_dict())
 
+        # Decode + inference only: the queue wait in acquire_engine() above is a
+        # separate cost, and this number is what the caller's speech-to-turn gap
+        # is split against (2026-12-07 latency review). perf_counter, one int.
+        _transcribe_started = time.perf_counter()
         result = engine.transcribe_file(
             file_bytes=audio,
             filename=file.filename,
@@ -150,6 +155,14 @@ async def transcriptions(
             # `verbose_json` + timestamp_granularities=word asks the engine for
             # per-word timings; without this flag the engine never produces them.
             word_timestamps="word" in (request.timestamp_granularities or "").lower(),
+        )
+        logger.info(
+            "Transcription completed",
+            extra={
+                "request_id": ctx.request_id,
+                "endpoint": "/audio/transcriptions",
+                "transcription_ms": int((time.perf_counter() - _transcribe_started) * 1000),
+            },
         )
 
         # OpenAI's response_format set: text/plain plus the subtitle formats,
