@@ -37,6 +37,10 @@ def settings(**kw) -> Settings:
         "AGENT_MSG_PROGRESS_PT": "Ainda estou verificando.",
         "AGENT_MSG_APOLOGY": "Sorry!",
         "AGENT_MSG_APOLOGY_PT": "Desculpa!",
+        "AGENT_MSG_SESSION_RESET": "New one.",
+        "AGENT_MSG_SESSION_RESET_PT": "Nova.",
+        "AGENT_MSG_SESSION_FRESH": "Fresh.",
+        "AGENT_MSG_SESSION_FRESH_PT": "Do zero.",
     }
     base.update(kw)
     return Settings(**base)
@@ -55,6 +59,10 @@ def test_clip_lines_cover_greeting_fillers_progress_and_apology_in_both_language
         "Ainda estou verificando.",
         "Sorry!",
         "Desculpa!",
+        "New one.",
+        "Nova.",
+        "Fresh.",
+        "Do zero.",
     ]
     assert "Hi" not in " ".join(clip_lines(settings(AGENT_GREETING="")))
     assert clip_lines(settings(AGENT_MSG_APOLOGY_PT="Sorry!")).count("Sorry!") == 1  # no duplicates

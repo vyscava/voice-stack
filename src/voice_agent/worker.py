@@ -20,7 +20,17 @@ from collections.abc import AsyncIterable, AsyncIterator
 from typing import Any
 
 from livekit import rtc
-from livekit.agents import Agent, AgentSession, FlushSentinel, JobContext, JobExecutorType, WorkerOptions, stt
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    FlushSentinel,
+    JobContext,
+    JobExecutorType,
+    StopResponse,
+    WorkerOptions,
+    llm,
+    stt,
+)
 from livekit.agents.voice import room_io
 from livekit.agents.voice.background_audio import BackgroundAudioPlayer
 from livekit.plugins import openai, silero
@@ -28,7 +38,7 @@ from livekit.plugins import openai, silero
 from core.settings import Settings, get_settings
 from voice_agent import metrics
 from voice_agent.audio_brain import check_audio_settings, check_openrouter_url, inner_settings
-from voice_agent.audio_clips import ensure_clips, say_greeting, shared_clips
+from voice_agent.audio_clips import ensure_clips, say_fixed, say_greeting, shared_clips
 from voice_agent.brains import Brain, ToolProgress, build_brain, history_from_chat_items
 from voice_agent.denoise import SAMPLE_RATE as DENOISE_RATE
 from voice_agent.denoise import DeepFilter, DenoisedAudioInput, noise_filter_mode, start_filter_build
@@ -37,6 +47,7 @@ from voice_agent.fillers import Filler, FillerPicker, parse_phrases
 from voice_agent.hosted_stt import HostedSTT, parse_keyterms
 from voice_agent.outbound_job import outbound_from_metadata, run_outbound
 from voice_agent.policy import guarded, preemptive_generation_allowed, voice_for_language, with_fillers, with_progress
+from voice_agent.sessions import CallSession, asserted_caller, call_session, is_reset_phrase
 from voice_agent.stream_audio import stream_url
 from voice_agent.stream_stt import AsrStreamSTT
 from voice_agent.ticks import BackgroundTicker, NullTicker, Ticker
@@ -248,6 +259,29 @@ class VoiceAgent(Agent):
         self.language: str | None = None
         self._fillers = build_fillers(settings)
         self._log_cascade_turn = True  # the audio agent turns it off while a fallback turn runs
+        # Which brain session this call talks to. The entrypoint gives a verified caller a lasting one.
+        self.sessions = CallSession(call_id, None, lambda: "")
+
+    async def on_user_turn_completed(self, turn_ctx: Any, new_message: Any) -> None:
+        s = self._settings
+        said = new_message.text_content or ""
+        if is_reset_phrase(said, s.AGENT_SESSION_RESET_PHRASES, name=s.AGENT_ASSISTANT_NAME):
+            self.sessions.reset()
+            await self.update_chat_ctx(llm.ChatContext.empty())
+            portuguese = (self.language or "").lower().startswith("pt")
+            await self.say_line(s.AGENT_MSG_SESSION_RESET_PT if portuguese else s.AGENT_MSG_SESSION_RESET)
+            raise StopResponse()  # the command is not a question for the brain
+        self.sessions.turn()
+        if self.sessions.take_notice():
+            portuguese = (self.language or "").lower().startswith("pt")
+            try:
+                await self.say_line(s.AGENT_MSG_SESSION_FRESH_PT if portuguese else s.AGENT_MSG_SESSION_FRESH)
+            except Exception:  # an error here would cost the caller the reply itself
+                logger.exception("session notice not said")
+
+    async def say_line(self, text: str) -> None:
+        """Queue a fixed line. Not awaited to its end: it plays ahead of the reply being prepared."""
+        say_fixed(self.session, self._settings, text, clips=getattr(self, "_clips", None))
 
     async def llm_node(self, chat_ctx: Any, tools: Any, model_settings: Any) -> AsyncIterator[str | FlushSentinel]:
         self._turn_id += 1
@@ -262,7 +296,9 @@ class VoiceAgent(Agent):
             outcome["value"] = "partial" if spoke["first"] else kind
             metrics.BRAIN_FAILURES.labels(kind=kind).inc()
 
-        reply = self._brain.reply(history, call_id=self._call_id, turn_id=self._turn_id, language=self.language)
+        reply = self._brain.reply(
+            history, call_id=self.sessions.request(), turn_id=self._turn_id, language=self.language
+        )
         lang = self.language
         stages = [
             (s.AGENT_ACK_AFTER_S, lambda: self._fillers.ack(lang)),
@@ -378,7 +414,8 @@ async def entrypoint(ctx: JobContext) -> None:
     audio_mode = settings.AGENT_BRAIN.strip().lower() == "audio"
     # With the talking model the regular brain is the inner one (it answers ask_assistant
     # and writes the opening of an outbound call).
-    brain = build_brain(inner_settings(settings) if audio_mode else settings)
+    brain_settings = inner_settings(settings) if audio_mode else settings
+    brain = build_brain(brain_settings)
     ctx.add_shutdown_callback(brain.aclose)
     ticker: Ticker | None = None
     if ticks_needed(settings):
@@ -400,6 +437,7 @@ async def entrypoint(ctx: JobContext) -> None:
         ctx.add_shutdown_callback(close_audio)
     else:
         agent = VoiceAgent(brain=brain, settings=settings, call_id=call_id, ticker=ticker)
+    agent.sessions = call_session(settings, brain_settings, call_id, ctx.room, outbound=outbound is not None)
     vad = await asyncio.to_thread(shared_vad)  # first load reads the model from disk
     session = build_session(settings, vad=vad)
     if session.stt is not None:  # built per call: its HTTP clients (hosted, fallback chain) close with the call
@@ -501,7 +539,7 @@ def start_missed_answers(agent: Any, room: Any, outbound: dict[str, str] | None)
         return False
     from voice_agent.audio_late import caller_key
 
-    start_missed(caller_key(room))
+    start_missed(asserted_caller(room) or caller_key(room))
     return True
 
 

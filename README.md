@@ -428,7 +428,7 @@ The **brain** is pluggable and only ever sees text:
 
 | `AGENT_BRAIN` | What answers |
 |---|---|
-| `openai` (default) | Any OpenAI-compatible `/v1/chat/completions` endpoint (llama.cpp, vLLM, a hosted API): `AGENT_LLM_URL`, `AGENT_LLM_MODEL`, optional `AGENT_LLM_API_KEY` (bearer key), `AGENT_LLM_EXTRA_BODY` JSON, and `AGENT_LLM_SESSION_HEADER`: a header that carries `voice-<call id>` for servers that keep one conversation per session (e.g. `X-Hermes-Session-Id`) |
+| `openai` (default) | Any OpenAI-compatible `/v1/chat/completions` endpoint (llama.cpp, vLLM, a hosted API): `AGENT_LLM_URL`, `AGENT_LLM_MODEL`, optional `AGENT_LLM_API_KEY` (bearer key), `AGENT_LLM_EXTRA_BODY` JSON, and `AGENT_LLM_SESSION_HEADER`: a header that carries `voice-<session id>` for servers that keep one conversation per session (e.g. `X-Hermes-Session-Id`). The session is the call, except for a [verified caller](#caller-sessions) |
 | `nats` | An agent on a NATS bus, over request/reply (`AGENT_NATS_URL`, `AGENT_PEER`); each turn carries the call id and turn number so the peer can keep one conversation per call |
 
 ```bash
@@ -445,6 +445,33 @@ Port `5004` serves a call page (`/`), short-lived room-scoped tokens
 can start a call, so put it behind whatever restricts access in your setup.
 Browsers may refuse to let a page on a public site connect to a private
 address, which is why the page is served by the agent itself.
+
+### Caller sessions
+
+With the `openai` brain and `AGENT_LLM_SESSION_HEADER` set, a **verified** caller keeps one brain session
+across calls (`voice-caller-<hash>-<random>`); everyone else gets one per call.
+Verified means someone other than the caller vouches for it:
+
+- a client of `/token` that authenticated the caller itself (a telephony bridge)
+  sends `X-Voice-Caller: <name>` with `Authorization: Bearer $AGENT_CALLER_TOKEN`.
+  The name is signed into the call token and the holder cannot change it. A bad
+  or unset token is `401`. Keep it on a trusted network or a TLS route.
+- or a SIP trunk/number listed in `AGENT_AUDIO_MISSED_CALLERS`. **List only
+  numbers the trunk itself authenticates** (extensions that register with your
+  PBX). Never list caller ID arriving over a provider trunk: it can be spoofed,
+  and whoever spoofs it continues that person's conversation.
+
+Calls the agent places are never verified. The session is replaced after
+`AGENT_SESSION_TTL_S` (12 h) without use, after `AGENT_SESSION_MAX_REQUESTS` (30)
+turns that asked the brain, which the agent says aloud, or when the caller says "new session" or
+"clear session" (`AGENT_SESSION_RESET_PHRASES`; the whole utterance, give or take
+`AGENT_ASSISTANT_NAME`). Each is logged as `session_reset` and counted in
+`voice_agent_session_resets_total{reason}`. `AGENT_SESSION_STATE_FILE` keeps
+sessions across restarts; it holds hashes, not names or numbers.
+
+Only the brain remembers: with `AGENT_BRAIN=audio` the talking model starts each
+call blank and learns of earlier ones only by asking the brain. A verified caller
+also gets answers that missed their last call.
 
 ### Outbound calls
 

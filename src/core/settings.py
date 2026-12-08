@@ -447,6 +447,39 @@ class Settings(BaseSettings):
             " conversation per session, e.g. X-Hermes-Session-Id for a Hermes api_server. Empty = not sent."
         ),
     )
+    # One session per VERIFIED caller instead of per call (voice_agent/sessions.py).
+    AGENT_SESSION_TTL_S: float = Field(
+        default=43200.0,
+        description=(
+            "A verified caller's session (AGENT_LLM_SESSION_HEADER) is continued by their next call until it has "
+            "been idle this many seconds. 0 = one session per call."
+        ),
+    )
+    AGENT_SESSION_MAX_REQUESTS: int = Field(
+        default=30,
+        description="Replace a caller's session after this many turns that asked it something, and say so. 0 = no cap.",
+    )
+    AGENT_SESSION_STATE_FILE: str = Field(
+        default="", description="Where caller sessions are kept across restarts. Empty = in memory only."
+    )
+    AGENT_SESSION_RESET_PHRASES: str = Field(
+        default="new session|clear session|start a new session|nova sessão|limpar sessão",
+        description="'|'-separated. An utterance that is one of these starts a new session.",
+    )
+    AGENT_ASSISTANT_NAME: str = Field(
+        default="", description="What callers call the assistant: ignored around a reset phrase."
+    )
+    AGENT_MSG_SESSION_RESET: str = Field(default="Okay, starting a new session.")
+    AGENT_MSG_SESSION_RESET_PT: str = Field(default="Certo, começando uma conversa nova.")
+    AGENT_MSG_SESSION_FRESH: str = Field(default="Just so you know, I'm starting a fresh conversation.")
+    AGENT_MSG_SESSION_FRESH_PT: str = Field(default="Só pra avisar, vou começar uma conversa nova.")
+    AGENT_CALLER_TOKEN: SecretStr = Field(
+        default=SecretStr(""),
+        description=(
+            "Bearer token that lets a client of /token (a telephony bridge that has authenticated its caller) name "
+            "that caller in an X-Voice-Caller header. Empty = nobody can."
+        ),
+    )
     AGENT_SYSTEM_PROMPT: str = Field(
         default=(
             "You are a friendly voice assistant on a live call. Answer in one to three short, natural spoken "

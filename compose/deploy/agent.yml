@@ -115,6 +115,16 @@ services:
       # otherwise keys sessions on the first user message and merges calls.
       # Set it empty for an endpoint that is not a Hermes api_server.
       AGENT_LLM_SESSION_HEADER: ${AGENT_LLM_SESSION_HEADER:-X-Hermes-Session-Id}
+      # A verified caller keeps one brain session across calls (voice_agent/sessions.py):
+      # until it is idle this long, takes this many requests, or the caller says
+      # "new session". Everyone else gets one session per call.
+      AGENT_SESSION_TTL_S: ${AGENT_SESSION_TTL_S:-43200}
+      AGENT_SESSION_MAX_REQUESTS: ${AGENT_SESSION_MAX_REQUESTS:-30}
+      AGENT_SESSION_RESET_PHRASES: ${AGENT_SESSION_RESET_PHRASES:-new session|clear session|start a new session|nova sessão|limpar sessão}
+      AGENT_SESSION_STATE_FILE: /app/state/sessions.json
+      AGENT_ASSISTANT_NAME: ${AGENT_ASSISTANT_NAME:-}
+      # Lets a telephony bridge that authenticated its caller name them on /token.
+      AGENT_CALLER_TOKEN: ${AGENT_CALLER_TOKEN:-}
       AGENT_NATS_URL: ${AGENT_NATS_URL:-}
       AGENT_SELF_NAME: ${AGENT_SELF_NAME:-voice-agent}
       AGENT_PEER: ${AGENT_PEER:-}
@@ -127,6 +137,9 @@ services:
       AGENT_VOICE_EN: ${AGENT_VOICE_EN:-bf_isabella}
       AGENT_VOICE_PT: ${AGENT_VOICE_PT:-pf_dora}
       AGENT_GREETING: ${AGENT_GREETING:-Hi, I'm listening.}
+
+    volumes:
+      - agent-state:/app/state
 
     ports:
       - "5004:5004"
@@ -152,6 +165,9 @@ services:
     networks:
       - asr
       - tts
+
+volumes:
+  agent-state:
 
 networks:
   asr:

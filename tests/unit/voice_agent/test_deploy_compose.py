@@ -195,3 +195,17 @@ def test_hosted_speech_provider_settings_pass_through_with_their_defaults():
     ):
         assert name in Settings.model_fields, name
         assert env[name] == "${" + name + ":-" + Settings.model_fields[name].default + "}", name
+
+
+def test_caller_sessions_are_forwarded_and_kept_on_a_volume():
+    env = _agent_environment()
+    forwarded = {name for name in Settings.model_fields if name.startswith(("AGENT_SESSION_", "AGENT_CALLER_TOKEN"))}
+    assert forwarded | {"AGENT_ASSISTANT_NAME"} <= set(env)
+    assert env["AGENT_CALLER_TOKEN"] == "${AGENT_CALLER_TOKEN:-}"
+    compose = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    state_dir = env["AGENT_SESSION_STATE_FILE"].rsplit("/", 1)[0]
+    assert f"agent-state:{state_dir}" in compose["services"]["agent"]["volumes"]
+    assert "agent-state" in compose["volumes"]
+    # a new named volume takes its owner from the image: without this the agent cannot write it
+    dockerfile = (COMPOSE.parents[2] / "Dockerfile").read_text(encoding="utf-8")
+    assert f"install -d -o voicestack -g voicestack {state_dir}" in dockerfile

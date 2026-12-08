@@ -52,6 +52,8 @@ def clip_lines(settings: Settings) -> list[str]:
     for raw in (settings.AGENT_MSG_PROGRESS, settings.AGENT_MSG_PROGRESS_PT):
         lines += parse_phrases(raw)
     lines += [settings.AGENT_MSG_APOLOGY, settings.AGENT_MSG_APOLOGY_PT]
+    lines += [settings.AGENT_MSG_SESSION_RESET, settings.AGENT_MSG_SESSION_RESET_PT]
+    lines += [settings.AGENT_MSG_SESSION_FRESH, settings.AGENT_MSG_SESSION_FRESH_PT]
     return list(dict.fromkeys(line.strip() for line in lines if line and line.strip()))
 
 
@@ -223,13 +225,19 @@ def ensure_clips(settings: Settings, cache: ClipCache) -> None:
         start_clip_render(settings, min_interval_s=RETRIGGER_S)
 
 
-async def say_greeting(session: Any, settings: Settings, *, clips: ClipCache | None) -> None:
-    """The greeting, in the audio model's voice when its clip is ready (``clips`` None: plain TTS)."""
-    text = settings.AGENT_GREETING
+def say_fixed(session: Any, settings: Settings, text: str, *, clips: ClipCache | None) -> Any:
+    """Queue one fixed line, in the audio model's voice when its clip is ready (``clips`` None: plain TTS).
+
+    Returns LiveKit's speech handle, which can be awaited for the end of the playout.
+    """
     clip = clips.get(settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE, text) if clips is not None else None
     if clips is not None:
         metrics.AUDIO_CLIPS.labels(source="cached" if clip else "tts").inc()
     if clip:
-        await session.say(text, audio=frames_of(clip))
-    else:
-        await session.say(text)
+        return session.say(text, audio=frames_of(clip))
+    return session.say(text)
+
+
+async def say_greeting(session: Any, settings: Settings, *, clips: ClipCache | None) -> None:
+    """The greeting, said to its end."""
+    await say_fixed(session, settings, settings.AGENT_GREETING, clips=clips)

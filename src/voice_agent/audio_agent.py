@@ -58,6 +58,7 @@ from voice_agent.audio_late import (
 from voice_agent.audio_persona import PersonaCache, shared_persona
 from voice_agent.audio_queue import FrameBuilder, Segment, TurnChannel, current_speech_handle
 from voice_agent.brains import Brain, Turn, history_from_chat_items
+from voice_agent.sessions import ASSERTED
 from voice_agent.turn_log import TurnStats
 from voice_agent.worker import VoiceAgent, apology_for
 
@@ -411,8 +412,9 @@ class AudioVoiceAgent(VoiceAgent):
         # The call's own session while it is free (the inner brain keeps the conversation); an ask that overlaps
         # another gets a session of its own, since the inner brain runs one request per session at a time.
         self._ask_count += 1
-        free = all(a.session_id != self._call_id for a in self._asks)
-        entry = _Ask(question, self._call_id if free else f"{self._call_id}-a{self._ask_count}", self._ask_count)
+        session = self.sessions.request()
+        free = all(a.session_id != session for a in self._asks)
+        entry = _Ask(question, session if free else f"{session}-a{self._ask_count}", self._ask_count)
         task = entry.task = asyncio.ensure_future(
             ask_inner(self._ask_brain, question, call_id=entry.session_id, turn_id=turn.number, language=lang)
         )
@@ -550,9 +552,10 @@ class AudioVoiceAgent(VoiceAgent):
     def start_missed(self, caller: str) -> None:
         """At the start of a call: remember the caller, and tell what they missed on their last call."""
         ttl = self._settings.AGENT_AUDIO_MISSED_TTL_S
-        allowed = ttl > 0 and caller in allowed_callers(self._settings.AGENT_AUDIO_MISSED_CALLERS)
-        # Only a listed caller (trunk/number, set by the SIP server) has missed answers kept or told:
-        # a number alone is a claim anyone can make.
+        listed = allowed_callers(self._settings.AGENT_AUDIO_MISSED_CALLERS)
+        allowed = ttl > 0 and (caller.startswith(ASSERTED) or caller in listed)
+        # Only a verified caller (asserted by our token, or a listed trunk/number set by the SIP server)
+        # has missed answers kept or told: a number alone is a claim anyone can make.
         self._caller = caller if allowed else ""
         logger.info(f"missed_answers call_id={self._call_id} caller={display_caller(caller)} allowed={allowed}")
         if not allowed:
