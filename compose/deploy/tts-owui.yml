@@ -40,6 +40,9 @@ services:
       # Never unload: a reload costs seconds on the first sentence of a reply.
       TTS_IDLE_TIMEOUT_MINUTES: "0"
       TTS_MAX_CONCURRENT_REQUESTS: "2"
+      # Reading a reply aloud asks for every sentence at once: let them queue.
+      TTS_QUEUE_MAX: "64"
+      TTS_QUEUE_TIMEOUT_S: "120"
       MAX_UPLOAD_SIZE_MB: "50"
 
     ports:

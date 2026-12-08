@@ -1,0 +1,77 @@
+# Read-aloud TTS on an NVIDIA GPU (docker/Dockerfile.kokoro-cuda), beside the CPU
+# service of compose/deploy/tts-owui.yml, which stays up as the fallback: point
+# the client at port 5002 again if the GPU or its driver fails. Loopback only.
+# The GPU is shared; this service uses about 1.2 GB of its memory.
+# Its own project name: without it this file and tts-owui.yml are both project
+# "deploy", and bringing one up would replace the other.
+name: voice-stack-tts-owui-gpu
+
+services:
+  tts:
+    image: ${VOICE_STACK_TTS_GPU_IMAGE}
+    container_name: voice-stack-tts-owui-gpu
+    restart: unless-stopped
+
+    environment:
+      SERVICE_MODE: tts
+      # onnxruntime reports to its vendor unless told not to
+      ORT_DISABLE_TELEMETRY: "1"
+      # Resident memory creeps ~465 MiB -> ~925 MiB in ~10 h until the memory
+      # guard 503'd every synthesis. Each serving thread gets its own glibc
+      # malloc arena that is rarely returned to the OS; two arenas bound that
+      # fragmentation. Watch voice_agent_errors_total{component="tts"}.
+      MALLOC_ARENA_MAX: "2"
+      ENV: production
+      LOG_LEVEL: info
+      HOST: 0.0.0.0
+      TTS_PORT: "5002"
+      CORS_ORIGINS: ""
+      DEBUGPY_ENABLE: "false"
+      TTS_ENGINE: kokoro
+      TTS_DEVICE: cpu
+      TTS_KOKORO_DEVICE: cuda
+      TTS_KOKORO_MODEL_PATH: /app/models/kokoro/kokoro-v1.0.onnx
+      TTS_KOKORO_VOICES_PATH: /app/models/kokoro/voices-v1.0.bin
+      TTS_KOKORO_DEFAULT_VOICE: af_heart
+      # Explicit, not 0: ONNX Runtime sizes its pool from the host's CPU count,
+      # not the container's, oversubscribes and runs several times slower.
+      TTS_KOKORO_THREADS: "4"
+      TTS_SAMPLE_RATE: "24000"
+      TTS_DEFAULT_LANG: en
+      TTS_AUTO_LANG: "true"
+      # Never unload: a reload costs seconds on the first sentence of a reply.
+      TTS_IDLE_TIMEOUT_MINUTES: "0"
+      TTS_MAX_CONCURRENT_REQUESTS: "2"
+      # Reading a reply aloud asks for every sentence at once: let them queue.
+      TTS_QUEUE_MAX: "64"
+      TTS_QUEUE_TIMEOUT_S: "120"
+      MAX_UPLOAD_SIZE_MB: "50"
+
+    ports:
+      - "127.0.0.1:5003:5002"
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5002/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+    deploy:
+      resources:
+        limits:
+          # Kokoro idles at ~465 MiB but its resident memory creeps up while
+          # serving. The service refuses work with 503 once the cgroup passes
+          # 90%; 3G leaves room for that and the CUDA runtime.
+          memory: 3G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
