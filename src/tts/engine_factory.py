@@ -16,6 +16,7 @@ from tts.exceptions import EngineUnavailableError
 _engine: TTSBase | None = None
 _LOCK: Final[Lock] = Lock()
 _semaphore: asyncio.Semaphore | None = None
+_waiting = 0  # requests queued for a slot; touched on the event loop only
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,32 @@ def get_audio_engine() -> TTSBase:
     return _engine
 
 
+def _busy() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Server is processing maximum concurrent requests",
+        headers={"Retry-After": "10"},  # Retry in 10 seconds
+    )
+
+
+async def _wait_for_slot(semaphore: asyncio.Semaphore) -> None:
+    """Queue for a busy slot. asyncio.Semaphore wakes waiters in arrival order."""
+    global _waiting
+
+    settings = get_settings()
+    if _waiting >= settings.TTS_QUEUE_MAX:
+        logger.warning("All TTS synthesis slots busy - rejecting request with 429")
+        raise _busy()
+    _waiting += 1
+    try:
+        await asyncio.wait_for(semaphore.acquire(), settings.TTS_QUEUE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        logger.warning("No TTS synthesis slot became free in time - rejecting with 429")
+        raise _busy() from None
+    finally:
+        _waiting -= 1
+
+
 async def acquire_engine() -> TTSBase:
     """
     Acquire the TTS engine with concurrency control.
@@ -116,14 +143,16 @@ async def acquire_engine() -> TTSBase:
     This function should be used by endpoints instead of calling get_audio_engine()
     directly. It enforces the MAX_CONCURRENT_REQUESTS limit by using a semaphore.
 
-    If all concurrent slots are busy, this function raises an HTTP 429 error
-    immediately (fail-fast) rather than queuing the request.
+    If all concurrent slots are busy, the request waits its turn, first come
+    first served, when TTS_QUEUE_MAX allows it. It gets an HTTP 429 when the
+    queue is full or off, or after TTS_QUEUE_TIMEOUT_S. The slot count itself
+    never grows: it bounds the memory and CPU synthesis can use.
 
     Returns:
         TTSBase: The TTS engine instance
 
     Raises:
-        HTTPException: 429 Too Many Requests if all slots are busy
+        HTTPException: 429 Too Many Requests if no slot can be had
 
     Example:
         ```python
@@ -142,18 +171,12 @@ async def acquire_engine() -> TTSBase:
     if _semaphore is None:
         get_audio_engine()
 
-    # Check if semaphore is locked (all slots busy)
-    if _semaphore is not None and _semaphore.locked():
-        logger.warning("All TTS synthesis slots busy - rejecting request with 429")
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Server is processing maximum concurrent requests",
-            headers={"Retry-After": "10"},  # Retry in 10 seconds
-        )
-
     # Acquire a slot
     if _semaphore is not None:
-        await _semaphore.acquire()
+        if _semaphore.locked():
+            await _wait_for_slot(_semaphore)
+        else:
+            await _semaphore.acquire()
         logger.debug(f"TTS slot acquired, {_semaphore._value} slots remaining")
 
     return get_audio_engine()

@@ -1,0 +1,28 @@
+# Kokoro TTS on an NVIDIA GPU, as a thin layer over the slim CPU image: the
+# ONNX Runtime build is swapped for the CUDA one, with its CUDA libraries from
+# pip wheels. Far smaller than docker/Dockerfile.cuda, which carries every
+# engine. The driver is injected at run time by the NVIDIA Container Toolkit.
+#
+#   docker build -f docker/Dockerfile.kokoro-cuda \
+#     --build-arg BASE_IMAGE=voice-stack:kokoro -t voice-stack:kokoro-cuda .
+#
+# onnxruntime-gpu takes the version the base image resolved, so a bump in
+# pyproject.toml reaches this image too.
+ARG BASE_IMAGE=voice-stack:kokoro
+FROM ${BASE_IMAGE}
+
+USER root
+RUN ORT_VERSION="$(/app/.venv/bin/python -c 'import importlib.metadata as m; print(m.version("onnxruntime"))')" && \
+    echo "onnxruntime ${ORT_VERSION} -> onnxruntime-gpu ${ORT_VERSION}" && \
+    /usr/local/bin/python3.11 -m pip --python /app/.venv/bin/python uninstall -y onnxruntime && \
+    /usr/local/bin/python3.11 -m pip --python /app/.venv/bin/python install --no-cache-dir "onnxruntime-gpu[cuda,cudnn]==${ORT_VERSION}"
+RUN find /app/.venv/lib/python3.11/site-packages/nvidia -type f -name 'lib*.so*' -printf '%h\n' \
+        | sort -u > /etc/ld.so.conf.d/voice-stack-cuda.conf && \
+    test -s /etc/ld.so.conf.d/voice-stack-cuda.conf && \
+    ldconfig
+USER voicestack
+
+# cuda, not auto: a session that cannot start on the GPU fails the start.
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    TTS_KOKORO_DEVICE=cuda

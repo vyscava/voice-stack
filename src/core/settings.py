@@ -174,6 +174,16 @@ class Settings(BaseSettings):
     TTS_MAX_CONCURRENT_REQUESTS: int = Field(
         default=2, description="Maximum number of concurrent TTS synthesis requests"
     )
+    TTS_QUEUE_MAX: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Requests allowed to wait, first come first served, for a busy TTS slot (0 = refuse with 429 at once)"
+        ),
+    )
+    TTS_QUEUE_TIMEOUT_S: float = Field(
+        default=60.0, gt=0, description="Longest wait for a TTS slot before refusing with 429"
+    )
 
     # -------------
     # Resource Safeguards (applies to both ASR and TTS)
