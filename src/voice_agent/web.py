@@ -27,6 +27,7 @@ from google.protobuf.duration_pb2 import Duration
 from core.settings import Settings, get_settings
 from voice_agent import calls, metrics
 from voice_agent.outbound import check_policy, parse_quiet_hours, parse_request
+from voice_agent.sessions import CALLER_ATTRIBUTE, CALLER_NAME_RE
 
 _PAGE = Path(__file__).parent / "static" / "index.html"
 _URL_PLACEHOLDER = "__LIVEKIT_URL__"
@@ -36,7 +37,8 @@ def new_room_name() -> str:
     return "call-" + secrets.token_hex(8)
 
 
-def mint_call_token(settings: Settings, room: str) -> str:
+def mint_call_token(settings: Settings, room: str, *, caller: str = "") -> str:
+    """A token to join ``room``. ``caller`` is vouched for by us: the holder cannot set or change it."""
     from livekit import api
 
     if not (settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET):
@@ -46,8 +48,10 @@ def mint_call_token(settings: Settings, room: str) -> str:
         .with_identity(settings.AGENT_CALLER_IDENTITY)
         .with_name(settings.AGENT_CALLER_IDENTITY)
         .with_ttl(timedelta(minutes=settings.AGENT_TOKEN_TTL_MIN))
-        .with_grants(api.VideoGrants(room_join=True, room=room))
+        .with_grants(api.VideoGrants(room_join=True, room=room, can_update_own_metadata=False))
     )
+    if caller:
+        token = token.with_attributes({CALLER_ATTRIBUTE: caller})
     return token.to_jwt()
 
 
@@ -140,11 +144,22 @@ def page() -> HTMLResponse:
 
 
 @app.get("/token")
-def token() -> Response:
+def token(
+    authorization: str = Header(default=""),
+    x_voice_caller: str | None = Header(default=None),
+) -> Response:
     settings = get_settings()
+    caller = ""
+    if x_voice_caller is not None:  # someone says who is calling: believe only the holder of AGENT_CALLER_TOKEN
+        secret = settings.AGENT_CALLER_TOKEN.get_secret_value().strip()
+        if not (secret and _authorized(authorization, secret) and CALLER_NAME_RE.fullmatch(x_voice_caller)):
+            metrics.CALLER_ASSERTIONS.labels(result="rejected").inc()
+            return JSONResponse({"error": "caller assertion refused"}, status_code=401)
+        metrics.CALLER_ASSERTIONS.labels(result="accepted").inc()
+        caller = x_voice_caller
     room = new_room_name()
     try:
-        jwt = mint_call_token(settings, room)
+        jwt = mint_call_token(settings, room, caller=caller)
     except RuntimeError as exc:
         return JSONResponse({"error": str(exc)}, status_code=503)
     return JSONResponse({"token": jwt, "room": room}, headers={"Cache-Control": "no-store"})

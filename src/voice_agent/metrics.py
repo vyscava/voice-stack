@@ -73,6 +73,20 @@ for _reason in ("timeout", "error"):
     STT_PRIMARY_FALLBACKS.labels(reason=_reason)
 for _service in ("primary", "fallback"):
     STT_REQUESTS.labels(service=_service)
+SESSION_RESETS = Counter(
+    "voice_agent_session_resets_total",
+    "Brain sessions replaced, by why: spoken (the caller asked), ttl (idle), length (the request cap).",
+    ["reason"],
+)
+CALLER_ASSERTIONS = Counter(
+    "voice_agent_caller_assertions_total",
+    "Requests to /token that named a caller, by result: accepted, rejected (bad or unset token, bad name).",
+    ["result"],
+)
+for _why in ("spoken", "ttl", "length"):
+    SESSION_RESETS.labels(reason=_why)
+for _result in ("accepted", "rejected"):
+    CALLER_ASSERTIONS.labels(result=_result)
 AUDIO_TURNS = Counter(
     "voice_agent_audio_turns_total",
     "Turns of AGENT_BRAIN=audio, by outcome: audio (the model spoke), tool (it asked the inner brain first), "

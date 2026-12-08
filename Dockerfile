@@ -278,6 +278,8 @@ RUN echo "apt refresh: ${APT_REFRESH}" && apt-get update -y && \
 
 RUN useradd -m -u 1000 -s /bin/bash voicestack
 WORKDIR /app
+# Caller sessions (AGENT_SESSION_STATE_FILE). A new named volume mounted here takes this owner.
+RUN install -d -o voicestack -g voicestack /app/state
 
 COPY --from=builder-agent --chown=voicestack:voicestack /build/.venv /app/.venv
 
