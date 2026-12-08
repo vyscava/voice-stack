@@ -16,6 +16,8 @@ services:
     restart: unless-stopped
 
     environment:
+      # onnxruntime reports to its vendor unless told not to
+      ORT_DISABLE_TELEMETRY: "1"
       SERVICE_MODE: tts
       # Resident memory crept ~465 MiB -> ~925 MiB in ~10 h until the memory
       # guard 503'd every synthesis. Each serving thread gets its own glibc

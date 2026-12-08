@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -734,37 +733,21 @@ class ASRBase(ABC):
         self, *, file: UploadFile, result: TranscribeResult, output: Output, max_line_len: int = 42
     ) -> StreamingResponse | JSONResponse:
         """
-        Create appropriate response for the requested output and
-        also persist a temp file for debugging / hand-off.
+        Create the response for the requested output. The transcript is answered from
+        memory and never written to a file.
         """
 
         # Choosing the Stream Headers
         media_type, ext = OUTPUT_HEADERS[output]
         body = self._write_output_body(result=result, output=output, max_line_len=max_line_len)
 
-        # Creating a TempFile and setting its name
-        tmp_dir = tempfile.gettempdir()
         safe_name = (file.filename or "audio").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
         base_no_ext = os.path.splitext(safe_name)[0] or "audio"
-        tmp_path = os.path.join(tmp_dir, f"{base_no_ext}.{ext}")
-
-        try:
-            if isinstance(body, dict):
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(body, f, ensure_ascii=False)
-            else:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    f.write(body)
-
-            logger.info("ASR/Bazarr wrote temp file: %s", tmp_path)
-        except Exception as e_write:
-            logger.warning("ASR/Bazarr could not write temp file (%s): %s", tmp_path, e_write)
 
         # Non-JSON formats: stream as text
         headers = {
             "Asr-Engine": settings.ASR_ENGINE or "UNKNOWN",
             "Content-Disposition": f'attachment; filename="{base_no_ext}.{ext}"',
-            "X-Temp-Path": tmp_path,
         }
 
         # Output is Output.JSON; JSON will return JSONResponse (schema-friendly)
