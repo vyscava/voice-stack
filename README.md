@@ -406,6 +406,13 @@ which reads *from* `.dm.` *to*. If your bus restricts publishing to `agents.<sel
 `GATEWAY_SELF_NAME` wrong is rejected **asynchronously**: the send still looks like it worked and the
 message simply never arrives.
 
+**How the answer comes back.** The message carries a reply inbox, a `msg_id` and an `ask_id`. A peer
+may answer the inbox (NATS request/reply). With topic `ask` (the production compose) it may instead
+publish a plaintext JSON message on `agents.<GATEWAY_AGENT>.dm.<GATEWAY_SELF_NAME>.reply` or
+`....ask`, with `text` and either `in_reply_to` (our `msg_id`) or our `ask_id`; `status` of `working`
+or `blocked` means "still going". The gateway needs subscribe permission on those two subjects as
+well as on its inbox.
+
 ---
 
 ## Voice Agent: live calls (optional)

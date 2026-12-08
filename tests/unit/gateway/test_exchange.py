@@ -53,7 +53,7 @@ class FakeAgent:
         self.reply, self.exc, self.delay = reply, exc, delay
         self.asked: list[str] = []
 
-    async def ask(self, text: str, *, timeout_s: float) -> str:
+    async def ask(self, text: str, *, timeout_s: float, meta: dict | None = None) -> str:
         self.asked.append(text)
         if self.delay:
             await asyncio.sleep(self.delay)
@@ -123,13 +123,15 @@ class TestAudioNeverReachesTheAgent:
         from gateway.exchange import Agent
 
         params = inspect.signature(Agent.ask).parameters
-        assert set(params) == {"self", "text", "timeout_s"}
+        # `meta` carries the request id; its type admits no bytes (checked below).
+        assert set(params) == {"self", "text", "timeout_s", "meta"}
 
         # eval_str because the module uses `from __future__ import annotations`,
         # which would otherwise make this compare against the STRING "str" and
         # pass for any annotation at all, including bytes.
         hints = inspect.get_annotations(Agent.ask, eval_str=True)
         assert hints["text"] is str
+        assert hints["meta"] == (dict[str, str | int] | None)
         assert hints["return"] is str
 
 

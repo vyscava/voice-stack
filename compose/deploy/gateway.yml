@@ -36,7 +36,9 @@ services:
       GATEWAY_SELF_NAME: ${GATEWAY_SELF_NAME}
       GATEWAY_AGENT: ${GATEWAY_AGENT}
       GATEWAY_NATS_URL: ${GATEWAY_NATS_URL}
-      GATEWAY_NATS_TOPIC: ${GATEWAY_NATS_TOPIC}
+      # "ask" tells a peer this DM is a question: its answer then cites the
+      # message and its progress notes are marked, so neither is guessed.
+      GATEWAY_NATS_TOPIC: ask
 
       GATEWAY_AGENT_TIMEOUT_S: ${GATEWAY_AGENT_TIMEOUT_S}
       GATEWAY_ASR_TIMEOUT_S: ${GATEWAY_ASR_TIMEOUT_S}

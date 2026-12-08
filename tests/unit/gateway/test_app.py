@@ -11,6 +11,8 @@ or a model.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -44,7 +46,7 @@ class FakeAgent:
     def __init__(self, reply="Hi.", exc=None):
         self.reply, self.exc = reply, exc
 
-    async def ask(self, text: str, *, timeout_s: float) -> str:
+    async def ask(self, text: str, *, timeout_s: float, meta: dict | None = None) -> str:
         if self.exc:
             raise self.exc
         return self.reply
@@ -286,3 +288,63 @@ class TestMetrics:
         client.post("/v1/voice/exchange", files={"file": ("u.wav", b"RIFFfake", "audio/wav")})
         body = client.get("/metrics").text
         assert "voice_gateway_exchange_duration_seconds_count" in body
+
+
+class _Lines:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def info(self, msg, *args, **kwargs):
+        self.lines.append(str(msg))
+
+    warning = debug = error = info
+
+
+class TestNoSpeechInTheLog:
+    """What was said is private: the log carries a length and a request id."""
+
+    SAID = "zebra-sentinel please do not log me"
+
+    class Artifact:
+        def looks_like_speech(self, audio):
+            return True
+
+        def is_known_hallucination(self, transcript):
+            return True
+
+    @pytest.mark.parametrize(
+        ("case", "outcome"),
+        [("ok", "ok"), ("timeout", "agent_timeout"), ("error", "agent_error"), ("artifact", "no_speech")],
+    )
+    def test_no_transcript_text(self, client, monkeypatch, case, outcome):
+        lines = _Lines()
+        monkeypatch.setattr(voice_endpoint, "logger", lines)
+        client.state["transcriber"] = FakeTranscriber(self.SAID)
+        if case == "timeout":
+            client.state["agent"] = FakeAgent(exc=TimeoutError())
+        if case == "error":
+            client.state["agent"] = FakeAgent(exc=RuntimeError("bus down"))
+        if case == "artifact":
+            monkeypatch.setattr(voice_endpoint, "build_gate", lambda: self.Artifact())
+
+        response = client.post("/v1/voice/exchange", files={"file": ("u.wav", b"RIFF....WAVE", "audio/wav")})
+
+        assert response.headers["X-Voice-Outcome"] == outcome
+        text = "\n".join(lines.lines)
+        assert "zebra" not in text
+        assert f"transcript_chars={len(self.SAID)}" in text
+        assert re.search(r"request_id=[0-9a-f]{32}", text)
+
+    def test_the_log_and_the_agent_share_one_request_id(self, client, monkeypatch):
+        lines, seen = _Lines(), {}
+
+        class Agent(FakeAgent):
+            async def ask(self, text, *, timeout_s, meta=None):
+                seen.update(meta or {})
+                return "Hi."
+
+        monkeypatch.setattr(voice_endpoint, "logger", lines)
+        client.state["agent"] = Agent()
+        client.post("/v1/voice/exchange", files={"file": ("u.wav", b"RIFF....WAVE", "audio/wav")})
+
+        assert f"request_id={seen['request_id']}" in "\n".join(lines.lines)

@@ -13,6 +13,7 @@ Two of these are worth the file on their own:
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -21,7 +22,206 @@ from gateway.agent import NatsAgent, _extract_reply
 from gateway.clients import _extract_transcript
 
 
+class _Sub:
+    def __init__(self, bus, subject):
+        self.bus, self.subject = bus, subject
+
+    async def unsubscribe(self):
+        self.bus.subs.pop(self.subject, None)
+
+
+class _Msg:
+    def __init__(self, data, headers=None):
+        self.data, self.headers = data, headers
+
+
+class FakeBus:
+    """A bus that answers a publish with scripted frames.
+
+    ``script(body)`` returns ``(where, data[, headers])`` tuples, ``where`` being
+    "inbox" (the request's reply subject) or a subject the peer publishes on. A
+    frame for a subject nobody subscribed to is dropped, as on the real bus.
+    """
+
+    is_connected = True
+
+    def __init__(self, script):
+        self.script = script
+        self.subs: dict = {}
+        self.subscribed: list[str] = []
+        self.body: dict = {}
+
+    def new_inbox(self):
+        return "_INBOX.me.abc"
+
+    async def subscribe(self, subject, cb):
+        self.subs[subject] = cb
+        self.subscribed.append(subject)
+        return _Sub(self, subject)
+
+    async def publish(self, subject, payload, reply=""):
+        self.body = json.loads(payload)
+        for where, data, *headers in self.script(self.body):
+            callback = self.subs.get(reply if where == "inbox" else where)
+            if callback:
+                await callback(_Msg(data, headers[0] if headers else None))
+
+
+DM = "agents.brain.dm.me.reply"
+DM_ASK = "agents.brain.dm.me.ask"
+
+
+def _dm(text, **fields):
+    return (DM, json.dumps({"text": text, **fields}).encode())
+
+
+async def _ask(script, timeout_s=0.2):
+    bus = FakeBus(script)
+    agent = NatsAgent(servers="nats://x:4222", self_name="me", peer="brain", topic="ask")
+    agent._nc = bus
+    try:
+        return await agent.ask("hello", timeout_s=timeout_s)
+    finally:
+        assert bus.subs == {}, "both subscriptions must be released, whatever happened"
+        if bus.subscribed:
+            assert bus.subscribed == ["_INBOX.me.abc", DM, DM_ASK], "the inbox and the two answer subjects only"
+
+
+class TestReplyOnTheDmSubject:
+    """Some peers cannot answer a request inbox: they publish a DM back to us."""
+
+    @pytest.mark.asyncio
+    async def test_a_dm_citing_our_message_is_the_answer(self):
+        assert await _ask(lambda b: [_dm("sunny", in_reply_to=b["msg_id"])]) == "sunny"
+
+    @pytest.mark.asyncio
+    async def test_a_dm_citing_our_ask_id_is_the_answer(self):
+        assert await _ask(lambda b: [_dm("sunny", ask_id=b["ask_id"], status="done")]) == "sunny"
+
+    @pytest.mark.asyncio
+    async def test_an_answer_on_the_topic_we_asked_on_counts(self):
+        """Some frameworks answer a turn on the topic the question came in on."""
+
+        def script(b):
+            return [(DM_ASK, json.dumps({"text": "sunny", "in_reply_to": b["msg_id"]}).encode())]
+
+        assert await _ask(script) == "sunny"
+
+    @pytest.mark.asyncio
+    async def test_a_withheld_reply_notice_is_an_error_not_speech(self):
+        notice = "[reply withheld by brain: outbound redaction refused (unavailable)]"
+        with pytest.raises(RuntimeError, match="could not answer"):
+            await _ask(lambda b: [_dm(notice, in_reply_to=b["msg_id"])])
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancellation_still_releases_both_subscriptions(self):
+        import asyncio
+
+        class SlowBus(FakeBus):
+            async def subscribe(self, subject, cb):
+                bus = self
+
+                class Slow(_Sub):
+                    async def unsubscribe(self):
+                        await asyncio.sleep(0.02)
+                        await super().unsubscribe()
+
+                await super().subscribe(subject, cb)
+                return Slow(bus, subject)
+
+        bus = SlowBus(lambda b: [])
+        agent = NatsAgent(servers="nats://x:4222", self_name="me", peer="brain", topic="ask")
+        agent._nc = bus
+        task = asyncio.create_task(agent.ask("hello", timeout_s=5))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.1)
+        assert bus.subs == {}
+
+    @pytest.mark.asyncio
+    async def test_another_topic_listens_on_the_inbox_only(self):
+        """Without topic "ask" no peer cites our ids, so there is nothing to subscribe to."""
+        bus = FakeBus(lambda b: [("inbox", b"ok")])
+        agent = NatsAgent(servers="nats://x:4222", self_name="me", peer="brain")
+        agent._nc = bus
+        assert await agent.ask("hello", timeout_s=1) == "ok"
+        assert bus.subscribed == ["_INBOX.me.abc"]
+
+    @pytest.mark.asyncio
+    async def test_other_dms_are_not_the_answer(self):
+        def script(b):
+            return [
+                _dm("unrelated"),
+                _dm("an older turn", in_reply_to="msg-0000000000"),
+                (DM, b"bare text"),
+                (DM, b"[1, 2]"),
+                _dm("mine", in_reply_to=b["msg_id"]),
+            ]
+
+        assert await _ask(script) == "mine"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["working", "blocked"])
+    async def test_a_progress_note_is_not_the_answer(self, status):
+        def script(b):
+            return [
+                _dm("let me check", in_reply_to=b["msg_id"], status=status),
+                _dm("done checking", in_reply_to=b["msg_id"], status="done"),
+            ]
+
+        assert await _ask(script) == "done checking"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_status_is_an_error_not_speech(self):
+        with pytest.raises(RuntimeError, match="could not answer"):
+            await _ask(lambda b: [_dm("stack trace", in_reply_to=b["msg_id"], status="failed")])
+
+    @pytest.mark.asyncio
+    async def test_only_unrelated_dms_time_out(self):
+        with pytest.raises(TimeoutError):
+            await _ask(lambda b: [_dm("unrelated")], timeout_s=0.05)
+
+    @pytest.mark.asyncio
+    async def test_each_ask_has_its_own_ids(self):
+        seen = []
+
+        def script(body):
+            seen.append((body["msg_id"], body["ask_id"]))
+            return [("inbox", b"ok")]
+
+        await _ask(script)
+        await _ask(script)
+        assert len({value for pair in seen for value in pair}) == 4
+
+
+class TestReplyOnTheInbox:
+    @pytest.mark.asyncio
+    async def test_a_stream_acknowledgement_is_not_the_answer(self):
+        """A stream that captures the subject acknowledges before the peer answers."""
+
+        def script(b):
+            return [("inbox", b'{"stream": "traffic", "seq": 7}'), ("inbox", b"sunny")]
+
+        assert await _ask(script) == "sunny"
+
+    @pytest.mark.asyncio
+    async def test_nobody_listening_fails_at_once(self):
+        with pytest.raises(RuntimeError, match="nobody is listening"):
+            await _ask(lambda b: [("inbox", b"", {"Status": "503"})])
+
+
 class TestSubjectGrammar:
+    def test_the_answer_subjects_are_the_peer_talking_to_us(self):
+        agent = NatsAgent(servers="nats://x:4222", self_name="voice-gateway", peer="assistant", topic="ask")
+        assert agent.answer_subjects == (
+            "agents.assistant.dm.voice-gateway.reply",
+            "agents.assistant.dm.voice-gateway.ask",
+        )
+
     def test_subject_is_from_dot_dm_dot_to(self):
         agent = NatsAgent(servers="nats://x:4222", self_name="voice-gateway", peer="assistant")
         assert agent.subject == "agents.voice-gateway.dm.assistant.voice"
@@ -396,23 +596,15 @@ class TestPerTurnMeta:
 
         sent: dict = {}
 
-        class Reply:
-            data = b'{"text": "ok"}'
-
-        class FakeConn:
-            is_connected = True
-
-            async def request(self, subject, payload, timeout):
-                sent["subject"] = subject
-                sent["body"] = json.loads(payload)
-                return Reply()
+        conn = FakeBus(lambda body: [("inbox", b'{"text": "ok"}')])
 
         async def fake_connect(servers, **kwargs):
-            return FakeConn()
+            return conn
 
         monkeypatch.setattr(nats, "connect", fake_connect)
         agent = NatsAgent(servers="nats://localhost:4222", self_name="voice-agent", peer="brain")
         assert await agent.ask(" hello there ", timeout_s=1, **ask_kwargs) == "ok"
+        sent["body"] = conn.body
         return sent["body"]
 
     @pytest.mark.asyncio
@@ -436,7 +628,12 @@ class TestPerTurnMeta:
     @pytest.mark.asyncio
     async def test_without_meta_the_payload_is_unchanged(self, monkeypatch):
         body = await self._sent_payload(monkeypatch)
+        ids = {key: body.pop(key) for key in ("msg_id", "ask_id", "id")}
+        assert ids["id"] == ids["msg_id"] != ids["ask_id"]
+        assert all(re.fullmatch(r"[A-Za-z0-9_-]{8,64}", value) for value in ids.values())
         assert body == {
+            "v": 1,
+            "type": "dm",
             "text": "hello there",
             "transcript": " hello there ",
             "source": "asr",
