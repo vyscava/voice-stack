@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -36,6 +38,35 @@ def test_transcriptions_text_response(asr_client: TestClient, sample_audio_bytes
     assert response.status_code == 200
     assert response.headers["content-type"] == "text/plain; charset=utf-8"
     assert isinstance(response.text, str)
+
+
+@pytest.mark.unit
+@pytest.mark.asr
+def test_transcription_completion_is_logged_with_timing(
+    asr_client: TestClient, sample_audio_bytes: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A completed transcription logs its request id and the ASR's own elapsed ms.
+
+    The caller-side voice gap is split against this number (2026-12-07 latency
+    review): without it the ASR leg is only bounded, never measured. The line
+    carries no transcript text.
+    """
+    with caplog.at_level(logging.INFO, logger="asr.app"):
+        response = asr_client.post(
+            "/v1/audio/transcriptions",
+            data={"model": "whisper-1", "response_format": "json"},
+            files={"file": ("test.wav", sample_audio_bytes, "audio/wav")},
+        )
+
+    assert response.status_code == 200
+    completed = [r for r in caplog.records if r.getMessage() == "Transcription completed"]
+    assert len(completed) == 1, [r.getMessage() for r in caplog.records]
+    record = completed[0]
+    assert record.levelno == logging.INFO
+    assert record.request_id.startswith("req_")
+    assert isinstance(record.transcription_ms, int)
+    assert record.transcription_ms >= 0
+    assert not hasattr(record, "text")
 
 
 @pytest.mark.unit
