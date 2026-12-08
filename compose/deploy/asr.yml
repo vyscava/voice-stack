@@ -19,6 +19,8 @@ services:
     restart: unless-stopped
 
     environment:
+      # onnxruntime reports to its vendor unless told not to
+      ORT_DISABLE_TELEMETRY: "1"
       SERVICE_MODE: asr
       ENV: production
       LOG_LEVEL: info
@@ -35,8 +37,9 @@ services:
       # faster: measured 1.18 s at 6 threads vs 1.25-1.70 s at 8-12.
       ASR_CPU_THREADS: "6"
       ASR_NUM_OF_WORKERS: "1"
-      ASR_CACHE_ENABLED: "true"
-      ASR_CACHE_MAX_ITEMS: "100"
+      # No transcript is kept: this service is also sent private recordings.
+      ASR_CACHE_ENABLED: "false"
+      ASR_CACHE_MAX_ITEMS: "0"
       # Greedy decoding: about 0.1 s faster per utterance than beam 5 with
       # matching transcripts on short en and pt test turns.
       ASR_TRANSCRIBE_BEAM_SIZE: "1"
@@ -60,8 +63,25 @@ services:
     volumes:
       - asr-models:/app/models
 
+    # Media must not reach disk. Starlette spools any upload over 1 MiB to a
+    # file, and the FFmpeg fallback stages input and decoded PCM the same way;
+    # both default to /tmp, so /tmp is memory-backed. 2 GiB holds two concurrent
+    # 500 MB uploads (Bazarr sends whole soundtracks) and their staged copies.
+    tmpfs:
+      - /tmp:size=2g,mode=1777
+
+    # No swap and no core dumps, so neither the tmpfs nor process memory can be
+    # written to the host disk.
+    mem_swappiness: 0
+    memswap_limit: 4g
+    ulimits:
+      core: 0
+
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5001/health"]
+      # The /tmp probe matters: /health never writes there, so without it a full
+      # tmpfs leaves the container (and the deploy gate) green while every
+      # upload fails with ENOSPC.
+      test: ["CMD-SHELL", "curl -f http://localhost:5001/health && echo x > /tmp/.hc && rm -f /tmp/.hc"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -72,7 +92,8 @@ services:
     deploy:
       resources:
         limits:
-          memory: 2G
+          # the model (about 1.1 GiB) plus a full tmpfs
+          memory: 4g
 
     logging:
       driver: json-file

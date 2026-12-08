@@ -22,6 +22,8 @@ services:
     restart: unless-stopped
 
     environment:
+      # onnxruntime reports to its vendor unless told not to
+      ORT_DISABLE_TELEMETRY: "1"
       SERVICE_MODE: asr
       ENV: production
       LOG_LEVEL: info
@@ -88,7 +90,7 @@ services:
       # The /tmp probe matters: /health never writes there, so without it a full
       # tmpfs leaves the container (and the deploy gate) green while every
       # upload fails with ENOSPC.
-      test: ["CMD-SHELL", "curl -f http://localhost:5001/health && touch /tmp/.hc && rm -f /tmp/.hc"]
+      test: ["CMD-SHELL", "curl -f http://localhost:5001/health && echo x > /tmp/.hc && rm -f /tmp/.hc"]
       interval: 30s
       timeout: 10s
       retries: 3

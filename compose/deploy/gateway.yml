@@ -16,6 +16,8 @@ services:
     restart: unless-stopped
 
     environment:
+      # onnxruntime reports to its vendor unless told not to
+      ORT_DISABLE_TELEMETRY: "1"
       SERVICE_MODE: gateway
       ENV: production
       LOG_LEVEL: info

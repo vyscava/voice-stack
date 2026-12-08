@@ -16,7 +16,8 @@ from core.settings import Settings
 
 DEPLOY = Path(__file__).resolve().parents[3] / "compose" / "deploy"
 # Read by the entrypoint or libraries, not by Settings.
-NOT_SETTINGS = {"SERVICE_MODE", "HF_HOME", "HF_HUB_CACHE"}
+# ORT_DISABLE_TELEMETRY is read by onnxruntime itself (test_deploy_compose_telemetry.py).
+NOT_SETTINGS = {"SERVICE_MODE", "HF_HOME", "HF_HUB_CACHE", "ORT_DISABLE_TELEMETRY"}
 
 
 def _service(name: str) -> dict:
