@@ -1,12 +1,19 @@
 """Reaching an agent over NATS, and getting an answer back.
 
-Why request/reply rather than publish
--------------------------------------
+Two ways an answer comes back
+-----------------------------
 ``publish`` reports success even when the server asynchronously rejects the
-message on an ACL violation. A gateway built on it would look healthy while
-every utterance vanished. ``request`` gives a real reply or a real timeout, and
-the reply rides an auto-negotiated inbox so there is no reply-subject to guess
-wrong.
+message on an ACL violation, so nothing here treats a send as success: only an
+answer does, and silence becomes a timeout.
+
+The message is published with a reply inbox, which a peer that speaks NATS
+request/reply answers directly. A peer that cannot (its framework does not hand
+the reply subject to the model) publishes a DM back instead, citing our
+``msg_id`` as ``in_reply_to`` or our ``ask_id``: on
+``agents.<peer>.dm.<self>.reply``, or on ``...<self>.ask`` when it answers on
+the topic it was asked on. All are awaited at once. Only the peer may publish on
+those subjects, and a DM that cites neither id is not an answer. This happens
+only with topic ``ask``, which is what makes a peer cite the ids.
 
 Subject grammar
 ---------------
@@ -29,8 +36,10 @@ as a routable message.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
+import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -125,6 +134,14 @@ class NatsAgent:
     def subject(self) -> str:
         return f"agents.{self._self_name}.dm.{self._peer}.{self._topic}"
 
+    @property
+    def answer_subjects(self) -> tuple[str, ...]:
+        """Where the peer publishes a DM back to us. Empty unless we asked on "ask"."""
+        if self._topic != "ask":
+            return ()
+        prefix = f"agents.{self._peer}.dm.{self._self_name}"
+        return (f"{prefix}.reply", f"{prefix}.ask")
+
     async def connect(self) -> None:
         """Connect once and reuse. Safe to call repeatedly.
 
@@ -187,9 +204,15 @@ class NatsAgent:
         #
         # So: whatever is added between here and ASR, `transcript` stays raw.
         # Collapsing these into one field would quietly remove that guarantee.
+        msg_id, ask_id = f"vg-{uuid.uuid4().hex}", f"vg-{uuid.uuid4().hex}"
         body: dict[str, object] = dict(meta or {})
         body.update(
             {
+                "v": 1,
+                "type": "dm",
+                "id": msg_id,
+                "msg_id": msg_id,
+                "ask_id": ask_id,
                 "text": text.strip(),
                 "transcript": text,
                 "source": "asr",
@@ -201,8 +224,7 @@ class NatsAgent:
 
         async def _connect_and_request() -> bytes:
             await self.connect()
-            response = await self._nc.request(self.subject, payload, timeout=timeout_s)
-            return response.data
+            return await self._publish_and_wait(payload, msg_id, ask_id)
 
         # The CONNECT is inside the bound, not just the request. A client that
         # is busy reconnecting to a dead server would otherwise hang the
@@ -222,6 +244,68 @@ class NatsAgent:
         metrics.AGENT_DURATION.observe(time.monotonic() - started)
 
         return _extract_reply(data)
+
+    async def _publish_and_wait(self, payload: bytes, msg_id: str, ask_id: str) -> bytes:
+        """Publish and return the first frame that answers it. The caller bounds the wait."""
+        frames: asyncio.Queue[tuple[bool, Any]] = asyncio.Queue()
+
+        async def _on_inbox(msg: Any) -> None:
+            frames.put_nowait((False, msg))
+
+        async def _on_dm(msg: Any) -> None:
+            frames.put_nowait((True, msg))
+
+        inbox = self._nc.new_inbox()
+        subscriptions = []
+        try:
+            # Subscribed before publishing, on the same connection: the server
+            # processes them in order, so a fast answer cannot be missed.
+            subscriptions.append(await self._nc.subscribe(inbox, cb=_on_inbox))
+            for subject in self.answer_subjects:
+                # One at a time: each must be on the list the moment it exists.
+                subscriptions.append(await self._nc.subscribe(subject, cb=_on_dm))  # noqa: PERF401
+            await self._nc.publish(self.subject, payload, reply=inbox)
+            while True:
+                by_dm, msg = await frames.get()
+                answer = _answer(msg, by_dm=by_dm, msg_id=msg_id, ask_id=ask_id)
+                if answer is not None:
+                    return answer
+        finally:
+            # Shielded: a second cancellation must not leave a subscription behind.
+            await asyncio.shield(_release(subscriptions))
+
+
+async def _release(subscriptions: list[Any]) -> None:
+    for subscription in subscriptions:
+        # Best effort: the connection may already be gone.
+        with contextlib.suppress(Exception):
+            await subscription.unsubscribe()
+
+
+def _answer(msg: Any, *, by_dm: bool, msg_id: str, ask_id: str) -> bytes | None:
+    """The frame's bytes if it answers our question, None to keep waiting."""
+    if not by_dm and (msg.headers or {}).get("Status") == "503":
+        raise RuntimeError("nobody is listening on the agent subject")
+    try:
+        body = json.loads(msg.data)
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if not isinstance(body, dict):
+        body = None
+    if by_dm:
+        if body is None or (body.get("in_reply_to") != msg_id and body.get("ask_id") != ask_id):
+            return None
+    elif body is not None and {"stream", "seq"} <= body.keys() and "text" not in body:
+        return None  # a stream's acknowledgement, not the peer
+    status = body.get("status") if body is not None else None
+    if status in ("working", "blocked"):
+        return None
+    text = body.get("text") if body is not None else None
+    # A peer that cannot send its answer sends this notice in its place.
+    withheld = by_dm and isinstance(text, str) and text.startswith("[reply withheld by ")
+    if status == "failed" or withheld:
+        raise RuntimeError("the agent reported that it could not answer")
+    return msg.data
 
 
 def _extract_reply(raw: bytes) -> str:

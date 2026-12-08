@@ -53,7 +53,7 @@ class Speaker(Protocol):
 class Agent(Protocol):
     """The agent transport. Text in, text out -- audio cannot pass through it."""
 
-    async def ask(self, text: str, *, timeout_s: float) -> str: ...
+    async def ask(self, text: str, *, timeout_s: float, meta: dict[str, str | int] | None = None) -> str: ...
 
 
 class SpeechGate(Protocol):
@@ -129,6 +129,7 @@ async def run_exchange(
     agent: Agent,
     policy: ExchangePolicy,
     gate: SpeechGate | None = None,
+    request_id: str = "",
 ) -> ExchangeResult:
     """Run one exchange. Returns a result for every outcome; raises for none."""
     # 0. Is this audio at all? Whisper does NOT return "I heard nothing" -- it
@@ -170,7 +171,8 @@ async def run_exchange(
             transcript=transcript,
             reply_text=policy.msg_no_speech,
             audio=await _try_speak(speaker, policy.msg_no_speech),
-            detail=f"transcript is a known silence artifact: {transcript!r}",
+            # `detail` is logged: never put what was heard in it.
+            detail="transcript is a known silence artifact",
         )
 
     if not _is_speech(transcript, policy):
@@ -186,7 +188,7 @@ async def run_exchange(
     try:
         # RAW, not stripped. The transport derives `text` from this and keeps
         # `transcript` verbatim, so the two fields can diverge. See NatsAgent.ask.
-        reply = await agent.ask(transcript, timeout_s=policy.agent_timeout_s)
+        reply = await agent.ask(transcript, timeout_s=policy.agent_timeout_s, meta={"request_id": request_id})
     except (TimeoutError, asyncio.TimeoutError):
         return ExchangeResult(
             outcome=Outcome.AGENT_TIMEOUT,

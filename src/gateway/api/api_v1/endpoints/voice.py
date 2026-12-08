@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 
 from fastapi import APIRouter, File, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -46,6 +47,7 @@ async def exchange(file: UploadFile = File(...)) -> Response:
     filename = file.filename or "utterance.wav"
 
     started = time.monotonic()
+    request_id = uuid.uuid4().hex
     result = await run_exchange(
         audio,
         filename=filename,
@@ -54,6 +56,7 @@ async def exchange(file: UploadFile = File(...)) -> Response:
         agent=build_agent(),
         policy=build_policy(),
         gate=build_gate(),
+        request_id=request_id,
     )
 
     # Record BEFORE logging, so a logging change can never silently drop
@@ -65,8 +68,8 @@ async def exchange(file: UploadFile = File(...)) -> Response:
 
     log = logger.info if result.outcome is Outcome.OK else logger.warning
     log(
-        f"exchange outcome={result.outcome.value} "
-        f"transcript={(result.transcript or '')[:80]!r} "
+        f"exchange outcome={result.outcome.value} request_id={request_id} "
+        f"transcript_chars={len(result.transcript or '')} "
         f"detail={result.detail or '-'}"
     )
 
