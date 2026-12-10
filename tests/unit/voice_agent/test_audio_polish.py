@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -228,11 +229,14 @@ async def test_a_4xx_makes_the_render_give_up_without_retrying(monkeypatch, capl
     audio = LineAudio(default=AudioError("HTTP 400: bad voice", status=400))
     monkeypatch.setattr(audio_clips, "build_audio_turn", lambda s: audio)
     monkeypatch.setattr(audio_clips, "RETRY_S", 0.01)
-    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    monkeypatch.setattr(audio_clips, "_gave_up", {})
     s = settings()
     await asyncio.to_thread(audio_clips._render_thread, s)
     assert len(audio.requests) <= audio_clips.RENDER_CONCURRENCY  # one pass, no second
-    assert (s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE) in audio_clips._gave_up
+    # A dict of key -> when it was refused (#39): the refusal expires, so what
+    # matters is that a FRESH timestamp was recorded, not merely membership.
+    refused_at = audio_clips._gave_up[(s.AGENT_AUDIO_MODEL, s.AGENT_AUDIO_VOICE)]
+    assert isinstance(refused_at, float)
     assert "giving up with" in caplog.text and "not rendered" in caplog.text and audio.closed
 
 
@@ -243,7 +247,7 @@ async def test_a_transient_failure_is_retried_with_backoff_then_given_up_with_th
     monkeypatch.setattr(audio_clips, "build_audio_turn", lambda s: audio)
     monkeypatch.setattr(audio_clips, "RETRY_S", 0.01)
     monkeypatch.setattr(audio_clips, "MAX_PASSES", 3)
-    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    monkeypatch.setattr(audio_clips, "_gave_up", {})
     s = settings()
     await asyncio.to_thread(audio_clips._render_thread, s)
     assert len(audio.requests) >= 3  # a pass each time
@@ -256,7 +260,7 @@ def test_a_call_finding_a_line_missing_retriggers_the_render_but_not_in_a_storm(
     monkeypatch.setattr(audio_clips, "_render_thread", lambda s: started.append(s))
     monkeypatch.setattr(audio_clips, "_thread", None)
     monkeypatch.setattr(audio_clips, "_last_start", 0.0)
-    monkeypatch.setattr(audio_clips, "_gave_up", set())
+    monkeypatch.setattr(audio_clips, "_gave_up", {})
     s = settings()
     full = ClipCache()
     for line in clip_lines(s):
@@ -269,7 +273,7 @@ def test_a_call_finding_a_line_missing_retriggers_the_render_but_not_in_a_storm(
     audio_clips.ensure_clips(s, ClipCache())
     assert len(started) == 1  # inside the re-trigger interval
     monkeypatch.setattr(audio_clips, "_last_start", 0.0)
-    audio_clips._gave_up.add((MODEL, VOICE))
+    audio_clips._gave_up[(MODEL, VOICE)] = time.monotonic()
     audio_clips.ensure_clips(s, ClipCache())
     assert len(started) == 1  # refused with a client error: never again
 

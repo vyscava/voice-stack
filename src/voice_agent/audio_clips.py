@@ -172,7 +172,13 @@ async def render_missing(settings: Settings, cache: ClipCache, turn: AudioTurn) 
 
 _state_lock = threading.Lock()
 _thread: threading.Thread | None = None
-_gave_up: set[tuple[str, str]] = set()  # (model, voice) the service refused with a client error
+#: (model, voice) → when the service last refused it with a client error (401/402/403).
+#: A SET of these never expired, so a rotated key or topped-up credits could not
+#: bring the voice back until the worker restarted (#39). The refusal is
+#: remembered for GAVE_UP_TTL_S and then re-tried: a key fix is exactly the kind
+#: of change that happens while the worker keeps running.
+_gave_up: dict[tuple[str, str], float] = {}
+GAVE_UP_TTL_S = 3600.0
 _last_start = 0.0
 
 
@@ -187,8 +193,9 @@ def _render_thread(settings: Settings) -> None:
                 if missing == 0:
                     logger.info("audio clips rendered")
                     return
-                if permanent:  # a bad voice or model: retrying cannot help
-                    _gave_up.add(key)
+                if permanent:  # a bad voice or model: retrying cannot help - for now
+                    with _state_lock:
+                        _gave_up[key] = time.monotonic()
                     break
                 await asyncio.sleep(min(RETRY_S * 2**attempt, MAX_BACKOFF_S))
             logger.error(f"audio clips: giving up with {missing} lines not rendered; the TTS speaks them")
@@ -196,6 +203,22 @@ def _render_thread(settings: Settings) -> None:
             await turn.aclose()
 
     asyncio.run(main())
+
+
+def _gave_up_recently(key: tuple[str, str]) -> bool:
+    """True while a client-error refusal for this model/voice is still fresh.
+
+    Expiry is the point: a permanent-looking refusal is often a rotated key or
+    an empty balance, both fixed without a restart. Forgetting the refusal after
+    GAVE_UP_TTL_S costs one failed render and restores the voice.
+    """
+    at = _gave_up.get(key)
+    if at is None:
+        return False
+    if time.monotonic() - at < GAVE_UP_TTL_S:
+        return True
+    del _gave_up[key]
+    return False
 
 
 def start_clip_render(settings: Settings, *, min_interval_s: float = 0.0) -> threading.Thread | None:
@@ -208,7 +231,7 @@ def start_clip_render(settings: Settings, *, min_interval_s: float = 0.0) -> thr
     with _state_lock:
         if _thread is not None and _thread.is_alive():
             return None
-        if (settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE) in _gave_up:
+        if _gave_up_recently((settings.AGENT_AUDIO_MODEL, settings.AGENT_AUDIO_VOICE)):
             return None
         if time.monotonic() - _last_start < min_interval_s:
             return None
