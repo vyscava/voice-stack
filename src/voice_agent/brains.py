@@ -254,11 +254,26 @@ class BrainStreamError(RuntimeError):
     """The endpoint reported an error inside the stream."""
 
 
+def _chunk_note(data: str) -> str:
+    """The chunk's SHAPE, never its text.
+
+    A stream chunk carries the model's reply, so a 120-character preview put
+    conversation content into the container log (#47). Length plus the kind of
+    parse failure is what actually diagnoses a malformed stream; the text is
+    not needed to fix it and must not be retained.
+    """
+    try:
+        json.loads(data)
+    except ValueError as exc:
+        return f"{len(data)} chars, not JSON ({exc.msg} at {exc.pos})"
+    return f"{len(data)} chars, JSON of an unexpected shape"
+
+
 def _delta_content(data: str) -> str | None:
     try:
         obj = json.loads(data)
     except ValueError:
-        logger.warning(f"brain stream: skipped an unreadable chunk: {data[:120]!r}")
+        logger.warning(f"brain stream: skipped an unreadable chunk ({_chunk_note(data)})")
         return None
     if isinstance(obj, dict) and obj.get("error"):
         # The SDK's parsed stream raised on this; keep it a failure, not a silent cut.
@@ -267,7 +282,7 @@ def _delta_content(data: str) -> str | None:
         choices = obj.get("choices") or []
         content = (choices[0].get("delta") or {}).get("content") if choices else None
     except (ValueError, AttributeError, IndexError):
-        logger.warning(f"brain stream: skipped an unreadable chunk: {data[:120]!r}")
+        logger.warning(f"brain stream: skipped an unreadable chunk ({_chunk_note(data)})")
         return None
     return content if isinstance(content, str) else None
 
@@ -287,7 +302,7 @@ def _tool_progress(data: str) -> ToolProgress | None:
         tool, status = str(obj.get("tool") or ""), str(obj.get("status") or "")
         label = str(obj.get("label") or tool)
     except (ValueError, AttributeError):
-        logger.warning(f"brain stream: skipped an unreadable tool event: {data[:120]!r}")
+        logger.warning(f"brain stream: skipped an unreadable tool event ({_chunk_note(data)})")
         return None
     return ToolProgress(tool=tool, label=label, status=status) if status else None
 
