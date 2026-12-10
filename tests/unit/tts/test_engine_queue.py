@@ -104,3 +104,34 @@ async def test_a_cancelled_waiter_leaves_no_trace(one_slot):
     assert engine_factory._waiting == 0
     engine_factory.release_engine()
     assert semaphore._value == 1
+
+
+async def test_the_health_endpoint_reports_the_queue(monkeypatch):
+    """Queued callers are invisible in active_requests: a slot is held or not.
+    A request waiting on a busy engine looked like normal load until it timed
+    out into a 429 (#44).
+
+    Asserts the payload MIRRORS the settings this process actually runs with,
+    rather than a literal the test itself injected: `tts.app` binds `settings`
+    at import, so a fixture patching `get_settings()` can hand back a different
+    object and the literal would be testing the fixture, not the code (this is
+    what failed the full-suite run).
+    """
+    import json
+
+    import tts.app as tts_app
+
+    monkeypatch.setattr(tts_app.settings, "TTS_QUEUE_MAX", 4, raising=False)
+    monkeypatch.setattr(tts_app.settings, "TTS_QUEUE_TIMEOUT_S", 7.5, raising=False)
+    engine_factory._waiting = 0
+    try:
+        payload = json.loads((await tts_app.detailed_health()).body)
+        assert payload["concurrency"]["queued_requests"] == 0
+        assert payload["concurrency"]["queue_max"] == 4
+        assert payload["concurrency"]["queue_timeout_s"] == 7.5
+
+        engine_factory._waiting = 2
+        payload = json.loads((await tts_app.detailed_health()).body)
+        assert payload["concurrency"]["queued_requests"] == 2
+    finally:
+        engine_factory._waiting = 0

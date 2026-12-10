@@ -211,7 +211,7 @@ async def detailed_health() -> JSONResponse:
     import psutil
 
     from core.memory import memory_snapshot
-    from tts.engine_factory import _engine, _semaphore
+    from tts.engine_factory import _engine, _semaphore, _waiting
 
     mem = memory_snapshot()
     swap = psutil.swap_memory()
@@ -251,6 +251,13 @@ async def detailed_health() -> JSONResponse:
             "active_requests": active_requests,
             "max_concurrent": max_concurrent,
             "available_slots": max_concurrent - active_requests,
+            # Queued callers are invisible in active_requests: a slot is either
+            # held or not. A client waiting on a busy engine therefore looked
+            # like normal load until it hit TTS_QUEUE_TIMEOUT_S and got a 429
+            # (#44). Report the queue itself.
+            "queued_requests": _waiting,
+            "queue_max": settings.TTS_QUEUE_MAX,
+            "queue_timeout_s": settings.TTS_QUEUE_TIMEOUT_S,
         },
         "config": {
             "idle_timeout_minutes": settings.TTS_IDLE_TIMEOUT_MINUTES,
