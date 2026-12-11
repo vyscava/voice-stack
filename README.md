@@ -490,6 +490,14 @@ attempt history and daily cap. The outbound agent's first brain turn begins
 with `[phone-system]`; brains should treat that as system context rather than
 words spoken by the person on the phone.
 
+`AGENT_CALL_TOKEN` must equal the token the caller holds. The deployment supplies it from
+the operator's secret store; the caller keeps its own copy. Rotate one without the other and
+`/v1/calls` answers `401 unauthorized` while every other route looks healthy — the symptom is
+a caller that cannot dial, not a server that is down. Change both in the same window, redeploy
+the agent, and confirm with `GET /v1/calls/probe-does-not-exist` using the caller's bearer:
+`404 unknown_call` means the values match, `401` means they do not. `AGENT_CALLER_TOKEN` is a
+different secret and is not the one compared here.
+
 Relevant settings are `AGENT_CALL_TOKEN`, `AGENT_CALL_TRUNK_NAME`,
 `AGENT_CALL_TO`, `AGENT_CALL_RING_TIMEOUT_S`, `AGENT_CALL_MAX_DURATION_S`,
 `AGENT_CALL_QUIET_HOURS`, `AGENT_CALL_TIMEZONE`, `AGENT_CALL_MAX_PER_DAY`, and
